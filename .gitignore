@@ -1,0 +1,26 @@
+.venv/
+__pycache__/
+*.pyc
+.temp/
+.pip-cache/
+
+# Downloaded by install.py
+models/
+ollama/
+
+# Personal data: never commit
+voice profile.dat
+memory.json
+routines.json
+Voice Notes.txt
+tests/real_*.json
+my icon.png
+my badge.png
+jarvis.ico
+*.lnk
+*.log
+.claude/
+backup*/
+claude projects.json
+camera before.json
+Screenshots/

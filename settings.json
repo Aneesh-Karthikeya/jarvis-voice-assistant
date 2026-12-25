@@ -1,0 +1,22 @@
+{
+  "wake_word": "hey_jarvis",
+  "wake_threshold": 0.5,
+  "hotkey": "ctrl+alt+j",
+  "microphone": null,
+  "language": "en",
+  "telugu": true,
+  "ai_model": "qwen3.5:4b",
+  "ollama_url": "http://127.0.0.1:11500",
+  "voice_replies": true,
+  "voice_rate": 3,
+  "voice_effect": true,
+  "confirm_timeout_seconds": 20,
+  "keep_listening_seconds": 120,
+  "call_me": "Boss",
+  "city": "",
+  "start_with_windows": true,
+  "show_face": true,
+  "see_screen": true,
+  "only_my_voice": true,
+  "voice_match_threshold": null
+}
