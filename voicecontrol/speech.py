@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import collections
+import functools
 import os
 import queue
+import threading
 import time
 from pathlib import Path
 
@@ -37,6 +39,72 @@ def default_microphone() -> tuple[str, str]:
         return "", ""
 
 
+def _switches(name: str) -> list:
+    """What Windows mutes a microphone with. Every microphone of that name."""
+    from comtypes import CLSCTX_ALL
+    from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+    found = AudioUtilities.GetDeviceEnumerator().EnumAudioEndpoints(1, 1)  # For recording, and connected.
+    devices = [found.Item(number) for number in range(found.GetCount())]
+    return [device.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None).QueryInterface(IAudioEndpointVolume) for device in devices
+            if name and (AudioUtilities.CreateDevice(device).FriendlyName or "").startswith(name)]
+
+
+def is_muted(name: str) -> bool:
+    try:
+        return any(switch.GetMute() for switch in _switches(name))
+    except Exception:
+        return False  # It was unplugged just now.
+
+
+def set_muted(name: str, muted: bool) -> bool:
+    """Returns whether there is such a microphone."""
+    switches = _switches(name)
+    for switch in switches:
+        switch.SetMute(int(muted), None)
+    return bool(switches)
+
+
+class _Spare:
+    """A microphone that stands in for the chosen one, with the last seconds of its sound."""
+
+    def __init__(self, name: str):
+        self.name, self.stream, self.sounded, self._opened = name, None, 0.0, time.monotonic()
+        self.blocks: collections.deque = collections.deque(maxlen=100)  # 8 seconds
+
+    def silent(self) -> bool:
+        return time.monotonic() - max(self.sounded, self._opened) > 3
+
+
+def _closeness(name: str) -> int:
+    """Which microphone is probably nearest to the mouth: one with a cable, then the PC's own. A wireless headset comes last, because music sounds
+    bad through it as long as its microphone is on."""
+    name = name.lower()
+    return 2 if "hands-free" in name or "bluetooth" in name else 1 if "array" in name or "internal" in name or "realtek" in name else 0
+
+
+def _levels(blocks) -> np.ndarray:
+    return np.array([np.sqrt(np.mean(block.astype(np.float32) ** 2)) for block in list(blocks)] or [0.0])
+
+
+def _range(blocks) -> float:
+    """How much louder the loudest sound was than the softest."""
+    levels = _levels(blocks)
+    return float(np.percentile(levels, 95) / max(np.percentile(levels, 20), 8.0))
+
+
+def _clearness(blocks) -> float:
+    """How far a voice stands out from everything else. 0 if nobody spoke."""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    blocks = list(blocks)
+    talk = np.zeros(len(blocks) * BLOCK, bool)
+    for part in get_speech_timestamps(np.concatenate(blocks).astype(np.float32) / 32768, VadOptions(threshold=0.5, min_speech_duration_ms=90, min_silence_duration_ms=100, speech_pad_ms=0)):
+        talk[part["start"]:part["end"]] = True
+    talk, levels = talk.reshape(len(blocks), BLOCK).mean(1) > 0.5, _levels(blocks)
+    if talk.sum() * BLOCK < 0.4 * RATE:
+        return 0.0
+    return float(levels[talk].mean() / max(np.percentile(levels, 20), 8.0))
+
+
 class Microphone:
     def __init__(self, name: str | None):
         self.name = name
@@ -45,7 +113,9 @@ class Microphone:
         self._kept: collections.deque = collections.deque()  # Sound that was put back, to be read first.
         self._stream, self._last = None, time.monotonic()
         self.speech_mode = False
-        self._spare, self._tried, self._sounded = None, False, None  # A second microphone, for while the first gives no sound at all.
+        self._spares: dict[str, _Spare] = {}  # Other microphones, for while the first gives no sound at all: a headset, and the PC's own.
+        self._tried, self._sounded, self._compared = False, None, 0.0
+        self.borrowed, self._noise, self._looked, self._muted = "", 0.0, 0.0, ""  # The name of the second one, and whether the one in use is muted.
         self.using, self.called, self._asked = "", name or "", 0.0  # Which one the default was, and what it is called.
 
     @property
@@ -57,7 +127,7 @@ class Microphone:
         if self._stream:
             return
         self._last = self._started = time.monotonic()
-        self._tried, self._sounded = False, None
+        self._tried, self._sounded, self.borrowed = False, None, ""
         if not self.name:
             self.using, self.called = default_microphone()
         self._stream = self._open_for_speech(sd, self.name, self._receive)
@@ -92,7 +162,7 @@ class Microphone:
             return None  # The normal way works with every microphone.
 
     def stop(self) -> None:
-        streams, self._stream, self._spare = (self._stream, self._spare), None, None
+        streams, self._stream, self._spares = [self._stream, *(spare.stream for spare in self._spares.values())], None, {}
         for stream in filter(None, streams):
             try:
                 stream.stop()
@@ -106,20 +176,39 @@ class Microphone:
         block, self._last = data[:, 0].copy(), time.monotonic()
         if block.max() > 4 or block.min() < -4:  # A real microphone always gives some noise, mostly hundreds. One that is off gives 0 or 1.
             self._sounded = self._last
-        elif self._spare:
+        elif self._spares:
             return
         self._take(block)
 
-    def _receive_spare(self, data, _frames, _time, _status) -> None:
-        if self._sounded is None or time.monotonic() - self._sounded > 1:  # The chosen microphone goes first as soon as it has sound.
-            self._take(data[:, 0].copy())
+    def _receive_spare(self, spare, data) -> None:
+        block = data[:, 0].copy()
+        spare.blocks.append(block)
+        if block.max() > 4 or block.min() < -4:
+            spare.sounded = time.monotonic()
+        if spare.name == self.borrowed and (self._sounded is None or time.monotonic() - self._sounded > 1):  # The chosen microphone goes first as soon as it has sound.
+            self._take(block)
 
     def _take(self, block) -> None:
+        if block.max() > 4 or block.min() < -4:
+            self._noise = time.monotonic()
         self.level = float(np.sqrt(np.mean(block.astype(np.float32) ** 2)) / 32768)
         try:
             self._blocks.put_nowait(block)
         except queue.Full:
             pass  # Nobody is listening; drop the audio.
+
+    def in_use(self) -> str:
+        return self.borrowed or self.called
+
+    def muted(self, now: bool = False) -> str:
+        """The name of the microphone he listens through, if it is muted in Windows, or "". Sound shows that it isn't, so Windows is asked
+        only while there is none, and only every three seconds unless it matters now."""
+        if time.monotonic() - self._noise < 2:
+            self._muted = ""
+        elif now or time.monotonic() - self._looked > 3:
+            self._looked = time.monotonic()
+            self._muted = self.in_use() if self.on and is_muted(self.in_use()) else ""
+        return self._muted
 
     def silent_for(self) -> float:
         """Seconds since the microphone last gave any sound at all, even silence."""
@@ -133,7 +222,7 @@ class Microphone:
         return time.monotonic() - (self._sounded or self._started) > (120 if self._sounded else 6)
 
     def borrow(self) -> str:
-        """Listen through another microphone as well, until the chosen one has sound. Returns its name, or "" if there is none."""
+        """Listen through other microphones as well, until the chosen one has sound. Returns the name of the one in use, or "" if there is none."""
         import sounddevice as sd
         self._tried = True
         try:
@@ -142,11 +231,42 @@ class Microphone:
         except (StopIteration, sd.PortAudioError):
             return ""
         others = [name for name in names if name != self.called and not any(word in name.lower() for word in ("virtual", "stereo mix", "loopback", "line in"))]
-        for name in sorted(others, key=lambda name: "array" not in name.lower()):
-            self._spare = self._open_for_speech(sd, name, self._receive_spare)
-            if self._spare:
-                return name
-        return ""
+        for name in sorted(others, key=_closeness):
+            if self._spares and (len(self._spares) == 2 or _closeness(name) == 2):
+                break
+            spare = _Spare(name)
+            spare.stream = self._open_for_speech(sd, name, lambda data, _frames, _time, _status, spare=spare: self._receive_spare(spare, data))
+            if spare.stream:
+                self._spares[name] = spare
+                self.borrowed = self.borrowed or name
+        return self.borrowed
+
+    def _other(self) -> _Spare | None:
+        """The second microphone that stands in, while they are needed."""
+        if len(self._spares) < 2 or self._sounded and time.monotonic() - self._sounded < 1:
+            return None
+        return next(spare for name, spare in self._spares.items() if name != self.borrowed)
+
+    def better(self) -> str:
+        """Change to the other microphone that stands in, if the user is clearly easier to understand there, such as when the headset lies on
+        the table. Returns its name, or "". Asked all the time, it looks every three seconds."""
+        other = self._other()
+        if not other or time.monotonic() - self._compared < 3:
+            return ""
+        self._compared = time.monotonic()
+        used = self._spares[self.borrowed]
+        if used.silent() and not other.silent():
+            self.borrowed = other.name
+        elif _range(other.blocks) > 1.5 * _range(used.blocks) and _clearness(other.blocks) > 1.6 * _clearness(used.blocks):  # The first is quick, and nearly always enough to see that nothing has to be done.
+            self.borrowed = other.name
+        else:
+            return ""
+        return other.name
+
+    def elsewhere(self, length: int) -> np.ndarray | None:
+        """The last sound, as the other microphone heard it."""
+        other = self._other()
+        return np.concatenate(list(other.blocks))[-length:] if other and other.blocks and not other.silent() else None
 
     def replaced(self) -> bool:
         """Has another default been chosen in Windows, or a headset been plugged in? Only if Jarvis follows the default."""
@@ -187,6 +307,11 @@ class Microphone:
 
     def pending(self) -> int:
         return self._blocks.qsize() + len(self._kept)
+
+    def waiting(self) -> list:
+        """The sound that came in and wasn't looked at yet. It stays there."""
+        with self._blocks.mutex:
+            return [*self._kept, *self._blocks.queue]
 
     def flush(self) -> None:
         self._kept.clear()
@@ -300,12 +425,32 @@ def _pad_only_a_little(array, length=3000, *, axis=-1):
     return np.pad(array, widths)
 
 
+def only_the_speech(audio) -> np.ndarray:
+    """Without the quiet before and after it."""
+    size = RATE // 50
+    loud = np.sqrt(np.mean(audio[:len(audio) // size * size].reshape(-1, size).astype(np.float32) ** 2, axis=1))
+    if not len(loud):
+        return audio[:0]
+    above = np.flatnonzero(loud > max(2.5 * np.percentile(loud, 10), 0.08 * np.percentile(loud, 98), 40))
+    return audio[max(0, above[0] - 3) * size:(above[-1] + 4) * size] if len(above) else audio[:0]
+
+
 QUICK, CAREFUL = 1500, 3000  # Hundredths of a second.
 SURE = -0.15  # Quickly heard words that scored above this were right in 66 of 66 tests, also in noise.
 _frames = CAREFUL
 
 
+def _alone(method):
+    """The speech model is used by one at a time, because how it listens is shared."""
+    @functools.wraps(method)
+    def wait_and_run(self, *args, **options):
+        with self._one_at_a_time:
+            return method(self, *args, **options)
+    return wait_and_run
+
+
 class Recognizer:
+    _one_at_a_time = threading.RLock()
     HINTS = "Claude, Chrome, Edge, YouTube, WhatsApp, Spotify, VS Code, PowerPoint, Excel, volume, brightness, screenshot"
 
     # For a second listen when the first made no sense. Nothing risky is in here, because it leans towards these.
@@ -343,6 +488,7 @@ class Recognizer:
         self.sure = self.confidence >= SURE
         return " ".join(s.text.strip() for s in kept).strip()
 
+    @_alone
     def text(self, audio, quick: bool = False) -> str:
         """The words in a recording. quick takes 0.1 instead of 0.26 seconds, but must be double-checked."""
         global _frames
@@ -360,6 +506,7 @@ class Recognizer:
         bands = self._model.feature_extractor.mel_filters.shape[0]
         self._model.model.encode(ctranslate2.StorageView.from_array(np.zeros((1, bands, QUICK), np.float32)))
 
+    @_alone
     def english(self, audio) -> float:
         """How much it sounds like English, from 0 to 1. In tests English was above 0.8, also with an accent, far away and
         in a crowd. Telugu talk was below 0.4, and Telugu commands with English words in them were anywhere."""
@@ -370,6 +517,23 @@ class Recognizer:
         finally:
             _frames = CAREFUL
 
+    def pattern(self, audio):
+        """How a short sound sounds, for sounds.py: to know a command again. None if it is too long, or nearly nothing. It takes 25 ms."""
+        from .sounds import smaller
+        sound = only_the_speech(audio)
+        if self.device != "graphics card" or not 0.25 * RATE <= len(sound) <= 5 * RATE:
+            return None
+        return smaller(self._frames_of(sound))
+
+    @_alone
+    def _frames_of(self, sound) -> np.ndarray:
+        import ctranslate2
+        bands = self._model.feature_extractor(sound.astype(np.float32) / 32768)[:, :600]
+        bands = np.pad(bands, ((0, 0), (0, 600 - bands.shape[1])))  # Always six seconds, because the same sound has to look the same.
+        heard = self._model.model.encode(ctranslate2.StorageView.from_array(np.ascontiguousarray(bands[None].astype(np.float32))), to_cpu=True)
+        return np.array(heard)[0][:len(sound) // 320]
+
+    @_alone
     def _expect(self, audio, words: str, frames: int, beam: int, tokens: int = 32, least: float = -0.8) -> str:
         """Listen for certain words. The hint makes it write them for almost anything, but then without conviction."""
         global _frames
@@ -400,6 +564,7 @@ class Recognizer:
                 return text
         return ""
 
+    @_alone
     def telugu(self, audio, makes_sense, foreign: bool = True, tries: str = "all") -> tuple[str, str]:
         """Listen for a command in Telugu. Returns what it means in English, or "", and the words as they were said.
 
@@ -481,6 +646,20 @@ def _trailing_silence(audio) -> float | None:
     return (len(audio) - speech[-1]["end"]) / RATE if speech else None
 
 
+def only_silence(audio) -> bool:
+    """Is there no speech in it?"""
+    return len(audio) < BLOCK or _trailing_silence(audio) is None
+
+
+def goes_on(audio, waiting: list) -> bool:
+    """Is someone who just paused speaking again, by the sound that came in meanwhile?"""
+    if len(waiting) < 2:
+        return False
+    loud = [float(np.sqrt(np.mean(block.astype(np.float32) ** 2))) for block in (*(audio[at:at + BLOCK] for at in range(0, len(audio) - BLOCK + 1, BLOCK)), *waiting)]
+    before, since = loud[:-len(waiting)], loud[-len(waiting):]
+    return bool(before) and sum(level > 0.4 * float(np.percentile(before, 80)) for level in since) >= 2
+
+
 def speech_only(audio):
     """The recording without its silent parts."""
     from faster_whisper.vad import VadOptions, get_speech_timestamps
@@ -522,11 +701,12 @@ class Room:
 
 
 def record_command(mic: Microphone, stopped, start_timeout=6.0, max_seconds=20.0, end_silence=0.9, skip=0,
-                   give_way=lambda: False, early=None, early_silence=0.12, before=8, hear=None, room: Room | None = None, rouse=None):
+                   give_way=lambda: False, early=None, early_silence=0.12, before=8, hear=None, room: Room | None = None, rouse=None, during=None):
     """Record until the speaker pauses. Returns None if nobody speaks.
 
     early(audio) is called at the start of every pause. It returns True if the command is already complete, or
     how many seconds of silence to wait for before treating it as finished. Speaking again cancels its answer.
+    None means that it gave up, because the speaker went on meanwhile. Then it is called again at the next pause.
 
     give_way() ends the wait for speech early, but never cuts off someone who is speaking.
 
@@ -537,14 +717,14 @@ def record_command(mic: Microphone, stopped, start_timeout=6.0, max_seconds=20.0
 
     Music or people in the background can sound like speech that never ends. So the command starts when a clearly
     louder voice does, and ends when the sound is back to how it was. room knows if many people are talking.
-    rouse() is called when speech starts, and every second while it lasts.
+    rouse() is called when speech starts, and every second while it lasts. during(blocks, talking) is called with every block after that.
     """
     roused = float("-inf")
     crowd, last_level = None, 0.0
     waiting_blocks = getattr(mic, "pending", lambda: 0)
     blocks, started = [], time.monotonic()
     heard, began, last_speech = 0.0, None, None  # Counted in seconds of sound, not clock time.
-    checked, complete, patience = False, False, end_silence
+    checked, complete, patience, unread = False, False, end_silence, 0
     loudest, softest, quiet_since = 0.0, float("inf"), None  # A drop in loudness shows the end of speech soonest.
     levels, background, talking_since, faded = [], None, None, 0
     while not stopped():
@@ -554,10 +734,10 @@ def record_command(mic: Microphone, stopped, start_timeout=6.0, max_seconds=20.0
         else:
             silence = heard - last_speech
             quiet = heard - quiet_since if quiet_since is not None else 0.0
-            if early and not checked and (silence >= early_silence or quiet >= 0.08):
-                checked = True
+            if early and not checked and unread <= 0 and (silence >= early_silence or quiet >= 0.08):
                 answer = early(np.concatenate(blocks))
-                complete, patience = answer is True, end_silence if answer is True else answer
+                checked, complete, patience = answer is not None, answer is True, end_silence if answer is True or answer is None else answer
+                unread = 0 if checked else waiting_blocks()  # First all that was said meanwhile.
             if not waiting_blocks():  # Only decide once all sound up to now has been looked at.
                 if (complete and max(silence, quiet) >= 0.16) or silence > patience or heard - began > max_seconds:
                     break
@@ -569,6 +749,7 @@ def record_command(mic: Microphone, stopped, start_timeout=6.0, max_seconds=20.0
         if hear:
             hear(block)
         blocks.append(block)
+        unread -= 1
         loudness = float(np.sqrt(np.mean(block.astype(np.float32) ** 2)))
         softest = min(softest, max(loudness, 1.0))
         is_quiet = last_speech is not None and loudness < loudest * 0.07 and loudness < max(softest * 3, loudest * 0.03)
@@ -619,6 +800,8 @@ def record_command(mic: Microphone, stopped, start_timeout=6.0, max_seconds=20.0
         elif last_speech is None and len(blocks) > 40:
             del blocks[:20]  # A long wait must not pile up silence.
             skip = 0
+        if during and last_speech is not None:
+            during(blocks, heard - last_speech < 0.1 and not is_quiet)
     return np.concatenate(blocks) if last_speech is not None and not stopped() else None
 
 

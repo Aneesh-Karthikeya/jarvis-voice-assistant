@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from voicecontrol import speech
 
 
-def record(pattern, pending=lambda: 0, **options):
+def record(pattern, pending=lambda: 0, took=lambda: None, **options):
     """pattern: one character per 80 ms block, '.' for silence. Returns the recorded pattern."""
     clock, position = [0.0], [0]
 
@@ -20,6 +20,7 @@ def record(pattern, pending=lambda: 0, **options):
 
         def read(self, timeout=0.2):
             clock[0] += 0.08
+            took()
             character = pattern[position[0]] if position[0] < len(pattern) else "."
             position[0] += 1
             return np.array([ord(character)], np.int16)
@@ -67,6 +68,28 @@ class RecordingTests(unittest.TestCase):
         with mock.patch.object(speech, "BLOCK", 1280):
             heard = record("cccc...cccc" + "." * 20, early=early, pending=lambda: backlog.__setitem__(0, max(0, backlog[0] - 1)) or backlog[0])
         self.assertEqual(heard.count("c"), 8)
+
+    def test_gives_up_on_half_a_sentence_and_hears_all_of_it_at_the_next_pause(self):
+        backlog, asked = [0], []
+
+        def early(audio):
+            asked.append("".join(chr(one) for one in audio))
+            if len(asked) == 1:
+                backlog[0] = 4  # The user spoke on while he was thinking.
+                return None
+            return True
+        with mock.patch.object(speech, "BLOCK", 1280):
+            heard = record("cccc..dddd" + "." * 20, early=early, pending=lambda: backlog[0], took=lambda: backlog.__setitem__(0, max(0, backlog[0] - 1)))
+        self.assertEqual(len(asked), 2)  # Not again before everything that was said meanwhile was looked at.
+        self.assertIn("dddd", asked[1])
+        self.assertIn("cccc..dddd", heard)
+        self.assertLessEqual(len(heard), 14)
+
+    def test_notices_that_the_user_speaks_on(self):
+        speaks, still, breath = np.full(speech.BLOCK, 3000, np.int16), np.full(speech.BLOCK, 20, np.int16), np.full(speech.BLOCK, 400, np.int16)
+        said = np.concatenate([speaks] * 10 + [still] * 2)
+        for waiting, goes_on in (([], False), ([still] * 9, False), ([still, breath, breath, still], False), ([still, speaks], False), ([still, speaks, speaks], True), ([still] * 5 + [speaks] * 2, True)):
+            self.assertEqual(speech.goes_on(said, waiting), goes_on)
 
     def test_early_can_ask_for_more_patience(self):
         self.assertIn("cccc" + "." * 9 + "dddd", record("cccc" + "." * 9 + "dddd", end_silence=0.5, early=lambda audio: 1.0))
@@ -200,13 +223,14 @@ class MicrophoneTests(unittest.TestCase):
             self.now = 107.0
             self.assertTrue(mic.deaf())
             mic.flush()
-            mic._spare, mic._tried = object(), True
+            spare = speech._Spare("Laptop")
+            mic._spares, mic.borrowed, mic._tried = {"Laptop": spare}, "Laptop", True
             self.assertFalse(mic.deaf())  # Tried already.
             mic._receive(silence, 4, None, None)
-            mic._receive_spare(sound, 4, None, None)
+            mic._receive_spare(spare, sound)
             self.assertEqual([int(mic.read(0)[0]), mic.read(0)], [9, None])  # Only the spare one counts.
             mic._receive(sound + 1, 4, None, None)
-            mic._receive_spare(sound, 4, None, None)
+            mic._receive_spare(spare, sound)
             self.assertEqual([int(mic.read(0)[0]), mic.read(0)], [10, None])  # The headset is on: it goes first at once.
             self.now, mic._tried = 200.0, False
             self.assertFalse(mic.deaf())  # It worked, so perhaps it is only quiet.
@@ -237,6 +261,115 @@ class VoiceEffectTests(unittest.TestCase):
 
     def test_silence_stays_silent(self):
         self.assertFalse(speech.polish(np.zeros(5000, np.int16), 22050).any())
+
+
+class MutedTests(unittest.TestCase):
+    """Windows can mute a microphone with a key on the keyboard. Once he was deaf without saying why."""
+
+    def mic(self):
+        mic = speech.Microphone(None)
+        mic._stream, mic.called = object(), "Headset"
+        return mic
+
+    def test_notices_that_the_one_he_listens_through_is_muted(self):
+        mic, muted = self.mic(), {"Laptop"}
+        with mock.patch.object(speech, "is_muted", side_effect=lambda name: name in muted) as asked, mock.patch.object(speech.time, "monotonic") as clock:
+            clock.return_value = 100.0
+            self.assertEqual(mic.muted(), "")
+            mic.borrowed = "Laptop"  # The headset is off, so he listens through the laptop.
+            self.assertEqual(mic.muted(), "")  # Asked just now.
+            clock.return_value = 104.0
+            self.assertEqual(mic.muted(), "Laptop")
+            self.assertEqual(asked.call_count, 2)
+            mic._take(np.full(1280, 300, np.int16))  # Real sound: it can't be muted, and Windows isn't even asked.
+            self.assertEqual(mic.muted(now=True), "")
+            self.assertEqual(asked.call_count, 2)
+
+    def test_the_faint_nothing_of_a_muted_one_is_not_sound(self):
+        mic = self.mic()
+        mic._take(np.ones(1280, np.int16))
+        with mock.patch.object(speech, "is_muted", return_value=True):
+            self.assertEqual(mic.muted(now=True), "Headset")
+
+
+class StandInTests(unittest.TestCase):
+    """While the default microphone gives no sound, a headset and the PC's own stand in for it."""
+
+    def setUp(self):
+        self.now = 100.0
+        clock = mock.patch.object(speech.time, "monotonic", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def microphone(self, *names):
+        import sounddevice as sd
+        mic = speech.Microphone(None)
+        mic.called, mic._stream, mic._started = "NGENUITY - Microphone (HyperX Virtual Audio Device)", mock.Mock(), 0.0
+        devices = [{"name": name, "max_input_channels": 1} for name in (mic.called, *names)]
+        self.heard = {}
+
+        def opens(sd, name, callback):
+            self.heard[name] = lambda block: callback(block[:, None], 0, 0, 0)
+            return mock.Mock()
+        with mock.patch.object(sd, "query_hostapis", return_value=[{"name": "Windows WASAPI", "devices": range(len(devices))}]), mock.patch.object(sd, "query_devices", lambda i: devices[i]), \
+                mock.patch.object(mic, "_open_for_speech", opens):
+            mic.borrow()
+        return mic
+
+    @staticmethod
+    def block(level):
+        return np.where(np.arange(speech.BLOCK) % 2, level, -level).astype(np.int16)
+
+    def play(self, mic, levels):
+        """Eight seconds: silence, a voice, silence."""
+        for number in range(100):
+            self.now += speech.BLOCK / speech.RATE
+            for name, (noise, voice) in levels.items():
+                self.heard[name](self.block(voice if 40 <= number < 70 else noise))
+
+    ARRAY, JBL, BUDS = "Microphone Array (Intel)", "Microphone (JBL TUNE 310C USB-C)", "Headset (Buds Hands-Free AG Audio)"
+
+    def test_takes_the_headset_with_a_cable_first(self):
+        self.assertEqual(self.microphone(self.ARRAY, self.JBL).borrowed, self.JBL)
+        self.assertEqual(self.microphone(self.BUDS, self.ARRAY).borrowed, self.ARRAY)
+        self.assertEqual(list(self.microphone(self.BUDS, self.ARRAY)._spares), [self.ARRAY])  # Opening it would spoil the sound of music.
+        self.assertEqual(self.microphone(self.BUDS).borrowed, self.BUDS)
+        self.assertEqual(self.microphone().borrowed, "")
+
+    def test_only_one_of_them_is_heard(self):
+        mic = self.microphone(self.ARRAY, self.JBL)
+        self.heard[self.ARRAY](self.block(700))
+        self.heard[self.JBL](self.block(50))
+        self.assertEqual(int(mic.read()[1]), 50)
+        self.assertIsNone(mic.read(timeout=0.01))
+
+    def test_changes_to_the_one_that_hears_the_user_best(self):
+        spoken = [{"start": 40 * speech.BLOCK, "end": 70 * speech.BLOCK}]
+        for levels, used in (({self.JBL: (20, 60), self.ARRAY: (30, 900)}, self.ARRAY), ({self.JBL: (20, 2000), self.ARRAY: (60, 700)}, self.JBL), ({self.JBL: (20, 600), self.ARRAY: (20, 700)}, self.JBL), ({self.JBL: (0, 0), self.ARRAY: (30, 40)}, self.ARRAY)):
+            mic = self.microphone(self.ARRAY, self.JBL)
+            self.play(mic, levels)
+            with mock.patch("faster_whisper.vad.get_speech_timestamps", return_value=spoken):
+                changed = mic.better()
+            self.assertEqual((mic.borrowed, changed), (used, used if used != self.JBL else ""), levels)
+            self.assertEqual(mic.better(), "")  # Not again at once.
+
+    def test_noise_alone_changes_nothing(self):
+        mic = self.microphone(self.ARRAY, self.JBL)
+        self.play(mic, {self.JBL: (20, 60), self.ARRAY: (30, 900)})
+        with mock.patch("faster_whisper.vad.get_speech_timestamps", return_value=[]):  # Typing, for example.
+            self.assertEqual(mic.better(), "")
+
+    def test_the_other_one_can_be_asked_too(self):
+        mic = self.microphone(self.ARRAY, self.JBL)
+        self.assertIsNone(mic.elsewhere(100))
+        self.play(mic, {self.JBL: (20, 60), self.ARRAY: (30, 900)})
+        self.assertEqual(len(mic.elsewhere(5 * speech.BLOCK)), 5 * speech.BLOCK)
+        self.assertEqual(abs(int(mic.elsewhere(35 * speech.BLOCK)[0])), 900)
+        mic._sounded = self.now  # The chosen one is back.
+        self.assertIsNone(mic.elsewhere(100))
+        self.now += 5
+        mic._sounded = self.now
+        self.assertEqual(mic.better(), "")
 
 
 if __name__ == "__main__":

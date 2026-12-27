@@ -10,6 +10,7 @@ Telugu voice is learned as well, and a command may match either.
 from __future__ import annotations
 
 import json
+import time
 
 import numpy as np
 
@@ -20,6 +21,9 @@ LOWEST, HIGHEST = 0.33, 0.45  # Limits for the automatic threshold. Strangers ra
 MARGIN = 0.12  # How far below the owner's own weakest sample a command may score.
 ROUGHLY = 0.30  # Enough for harmless commands in Telugu, as long as the voice was only learned in English.
 SAME_PERSON = 0.18  # The least the Telugu voice has to score with the English one.
+# Right after a sure match, a command may score a little less, if it sounds like that one: 0.43 of 0.44 was once ignored. In tests with computer
+# voices, two commands of the same voice were this alike in 9 of 10 cases, and those of different voices never, also in a room full of people.
+JUST_NOW, ALIKE, NEARLY = 120, 0.45, 0.12
 SHORT, SHORT_ALLOWANCE = 1.0, 0.08  # Under a second of speech, even the owner scores lower.
 
 
@@ -62,6 +66,7 @@ class VoiceMatcher:
         self._fixed_threshold = threshold
         self.voice: np.ndarray | None = None
         self.threshold = LOWEST
+        self._heard: list[tuple[float, np.ndarray]] = []  # The last commands that were surely the owner's: when, and how they sounded.
         self.telugu: tuple[np.ndarray, float] | None = None  # The voice in Telugu, and its own threshold.
         self._load()
 
@@ -77,9 +82,15 @@ class VoiceMatcher:
         numbers = self._model.run(None, {self._input: features(speech[:10 * RATE])[None]})[0][0]
         return numbers / np.linalg.norm(numbers)
 
+    def touch(self) -> None:
+        """Bring it back into memory."""
+        self._model.run(None, {self._input: np.zeros((1, 100, 80), np.float32)})
+
     def score(self, audio: np.ndarray) -> float:
         """How well it matches the voice, in the language that fits best. It has to reach threshold in both."""
-        numbers = self.describe(audio)
+        return self._score_of(self.describe(audio))
+
+    def _score_of(self, numbers) -> float:
         if numbers is None or self.voice is None:
             return 0.0
         found = float(numbers @ self.voice)
@@ -88,8 +99,13 @@ class VoiceMatcher:
         return found
 
     def is_owner(self, audio: np.ndarray) -> tuple[bool, float]:
-        score = self.score(audio)
-        return score >= self.needed(audio), score
+        numbers, needed = self.describe(audio), self.needed(audio)
+        score, now = self._score_of(numbers), time.monotonic()
+        if score >= needed:
+            self._heard = [*self._heard, (now, numbers)][-2:]
+            return True, score
+        lately = [heard for when, heard in self._heard if now - when < JUST_NOW]
+        return bool(numbers is not None and lately and score >= needed - NEARLY and max(float(numbers @ heard) for heard in lately) >= ALIKE), score
 
     def needed(self, audio: np.ndarray) -> float:
         """The score a recording must reach. Never below 0.30."""

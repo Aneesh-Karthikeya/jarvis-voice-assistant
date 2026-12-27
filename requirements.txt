@@ -16,3 +16,4 @@ nvidia-cublas-cu12==12.9.2.10
 nvidia-cudnn-cu12==9.29.0.40
 sentencepiece==0.2.3
 send2trash
+claude-agent-sdk==0.2.205

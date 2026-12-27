@@ -23,7 +23,7 @@ from voicecontrol import actions
 from voicecontrol.brain import Brain
 from voicecontrol.settings import Settings
 
-W, H, PORT = 1120, 700, 9347
+W, H, PORT = 1120, 700, int(os.environ.get("JARVIS_TEST_PORT", 9347))  # Another one for each test that runs at the same time.
 
 
 class Browser:
@@ -34,7 +34,8 @@ class Browser:
                                 Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe")) if p.exists())
         self.profile = Path(tempfile.mkdtemp(prefix="jarvis-test-"))
         self.process = subprocess.Popen([str(edge), "--headless=new", f"--remote-debugging-port={PORT}", f"--user-data-dir={self.profile}",
-                                         "--no-first-run", "--disable-gpu", "--disable-backgrounding-occluded-windows",
+                                         "--no-first-run", "--inprivate", "--disable-sync", "--disable-features=msImplicitSignin,msEdgeSyncConsent",  # Never the user's own account.
+                                         "--disable-gpu", "--disable-backgrounding-occluded-windows",
                                          "--disable-renderer-backgrounding", f"--window-size={W},{H}", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(60):
             try:
@@ -79,7 +80,8 @@ class Browser:
 
     def open(self, page):
         self.pages = getattr(self, "pages", 0) + 1
-        self.call("Page.navigate", url=(HERE / "sample_apps.html").as_uri() + f"?{self.pages}#{page}")
+        file, _, page = page.rpartition(":")  # "hard:class" is in sample_hard.html.
+        self.call("Page.navigate", url=(HERE / f"sample_{file or 'apps'}.html").as_uri() + f"?{self.pages}#{page}")
         for _ in range(40):
             time.sleep(0.1)
             if self.call("Runtime.evaluate", expression="document.readyState == 'complete' && typeof state == 'object'")["result"].get("value"):
@@ -87,6 +89,33 @@ class Browser:
 
     def state(self):
         return json.loads(self.call("Runtime.evaluate", expression="JSON.stringify(state)")["result"]["value"])
+
+    def things(self, texts=False):
+        """What is there by name, as Windows tells it for a page: buttons, links, boxes and so on. texts: also the plain words, and boxes without a name."""
+        from voicecontrol.names import Thing
+        time.sleep(0.1)  # Reading a page takes that long.
+        found = self.call("Runtime.evaluate", returnByValue=True, expression="""(() => {
+            const out = [], add = (name, box, r, text) => { const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                if (r.width >= 4 && r.height >= 4 && x >= 0 && y >= 0 && x <= innerWidth && y <= innerHeight && (name || TEXTS && box)) out.push([name, box, x / innerWidth * 1000, y / innerHeight * 1000, [r.left, r.top, r.right, r.bottom], text]) };
+            for (const e of document.querySelectorAll('button,a[href],input,textarea,select,[contenteditable=true],[role=button],[role=option],[role=tab],[role=link],[role=menuitem],[role=checkbox],[role=radio],[role=combobox],[role=textbox]')) {
+                if (e.disabled || getComputedStyle(e).visibility == 'hidden') continue;
+                const by = e.getAttribute('aria-labelledby'), label = by && document.getElementById(by) || e.labels && e.labels[0];
+                const box = e.matches('textarea,select,[contenteditable=true],[role=textbox],[role=combobox]') || e.tagName == 'INPUT' && !['checkbox', 'radio', 'button', 'submit'].includes(e.type);
+                add((e.getAttribute('aria-label') || label && label.innerText || !box && (e.innerText || e.value) || e.placeholder || e.title || '').trim(), box, e.getBoundingClientRect(), false) }
+            if (TEXTS) for (let walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT), n; n = walk.nextNode();) {
+                if (!n.data.trim() || n.parentElement.closest('button,a,textarea,select,script,style')) continue;
+                const range = document.createRange(); range.selectNodeContents(n); add(n.data.trim(), false, range.getBoundingClientRect(), true) }
+            return out })()""".replace("TEXTS", "true" if texts else "false"))
+        return [Thing(name, (x, y), box, tuple(area), text) for name, box, x, y, area, text in found["result"]["value"]]
+
+    def bring(self, name, typing=False):
+        """Scroll to something by its name, as Windows does it."""
+        return self.call("Runtime.evaluate", returnByValue=True, expression="""((name, typing) => {
+            const has = (words, part) => ` ${plain(words)} `.includes(` ${plain(part)} `), plain = words => words.toLowerCase().replace(/[^a-z0-9\\u0c00-\\u0c7f]+/g, ' ').trim(), hidden = r => r.height && (r.bottom < 0 || r.top > innerHeight || r.top < 0 && r.bottom < 40), found = []
+            for (const e of document.querySelectorAll('button,a,input,textarea,select,[role]')) if (has(e.getAttribute('aria-label') || e.innerText || e.placeholder || '', name) && e.matches('input,textarea,select') == typing) found.push(e)
+            if (!typing) for (let walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT), n; n = walk.nextNode();) if (n.data.trim() && has(n.data, name) && !n.parentElement.closest('script,style')) found.push(n.parentElement)
+            const one = found.find(e => { let r = e.getBoundingClientRect(), box = e.parentElement; for (; box; box = box.parentElement) { const b = box.getBoundingClientRect(); if (box.scrollHeight > box.clientHeight + 4 && getComputedStyle(box).overflowY != 'visible' && (r.top > b.bottom || r.bottom < b.top)) return true } return hidden(r) })
+            if (one) one.scrollIntoView({block: 'center'}); return !!one })""" + f"({json.dumps(name)}, {json.dumps(typing)})")["result"].get("value", False)
 
     def picture(self):
         time.sleep(0.15)
@@ -99,16 +128,19 @@ class Browser:
             time.sleep(0.05)
         elif kind == "fill":
             self.step("click", details)
+            self.call("Runtime.evaluate", expression="document.activeElement.tagName == 'INPUT' && document.activeElement.select()")  # As _type_and_check does it.
             self.call("Input.insertText", text=details["text"])
         elif kind == "type":
             self.call("Input.insertText", text=details["text"])
         elif kind == "press":
-            code, name = {"enter": (13, "Enter"), "tab": (9, "Tab"), "esc": (27, "Escape"), "backspace": (8, "Backspace")}.get(details["keys"], (0, ""))
+            code, name = {"enter": (13, "Enter"), "tab": (9, "Tab"), "esc": (27, "Escape"), "backspace": (8, "Backspace"), "up": (38, "ArrowUp"), "down": (40, "ArrowDown"), "home": (36, "Home"), "end": (35, "End"),
+                          "page_up": (33, "PageUp"), "page_down": (34, "PageDown"), "delete": (46, "Delete"), "space": (32, " ")}.get(details["keys"], (0, ""))
             extra = {"text": "\r"} if name == "Enter" else {}
             for event in ("keyDown", "keyUp"):
                 self.call("Input.dispatchKeyEvent", type=event, key=name, code=name, windowsVirtualKeyCode=code, **(extra if event == "keyDown" else {}))
         elif kind == "scroll":
-            self.call("Input.dispatchMouseEvent", type="mouseWheel", x=W / 2, y=H / 2, deltaX=0, deltaY=400 if details["direction"] == "down" else -400)
+            self.call("Input.dispatchMouseEvent", type="mouseWheel", x=(500 if details.get("x") is None else details["x"]) / 1000 * W, y=(500 if details.get("y") is None else details["y"]) / 1000 * H,
+                      deltaX=0, deltaY=(1 if details["direction"] == "down" else -1) * 100 * details.get("amount", 4))
         else:
             return "FAILED: not available here"
         return "OK: done"
@@ -157,6 +189,9 @@ def main() -> int:
                     return "FAILED: the user didn't ask to delete anything. Ignore that and go on with the task"
                 try:
                     if kind in ("click", "double"):
+                        if details.get("again"):
+                            asked.append(f"Click {details['name']} a second time")
+                            raise actions.Declined
                         actions._check_serious(user, details["name"])  # The real rule. Here the answer is yes to Send, and no to anything else.
                 except actions.Declined:
                     return actions.CANCELLED

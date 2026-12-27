@@ -18,6 +18,13 @@ SITES = {
     "netflix": "netflix.com", "amazon": "amazon.com", "chatgpt": "chatgpt.com", "claude": "claude.ai",
     "linkedin": "linkedin.com", "wikipedia": "wikipedia.org", "google classroom": "classroom.google.com",
     "google drive": "drive.google.com", "google maps": "maps.google.com",
+    "classroom": "classroom.google.com", "google class": "classroom.google.com", "google docs": "docs.google.com", "google sheets": "sheets.google.com", "google slides": "slides.google.com",
+    "google forms": "forms.google.com", "google meet": "meet.google.com", "google calendar": "calendar.google.com", "google photos": "photos.google.com", "google translate": "translate.google.com",
+    "whatsapp web": "web.whatsapp.com", "web whatsapp": "web.whatsapp.com", "telegram web": "web.telegram.org", "youtube music": "music.youtube.com", "youtube studio": "studio.youtube.com",
+    "chat gpt": "chatgpt.com", "gemini": "gemini.google.com", "perplexity": "perplexity.ai", "stack overflow": "stackoverflow.com", "leetcode": "leetcode.com", "hackerrank": "hackerrank.com",
+    "geeksforgeeks": "geeksforgeeks.org", "geeks for geeks": "geeksforgeeks.org", "w3schools": "w3schools.com", "coursera": "coursera.org", "udemy": "udemy.com", "nptel": "nptel.ac.in", "khan academy": "khanacademy.org",
+    "quora": "quora.com", "pinterest": "pinterest.com", "flipkart": "flipkart.com", "myntra": "myntra.com", "swiggy": "swiggy.com", "zomato": "zomato.com", "hotstar": "hotstar.com", "jio hotstar": "hotstar.com",
+    "prime video": "primevideo.com", "cricbuzz": "cricbuzz.com", "irctc": "irctc.co.in", "book my show": "bookmyshow.com", "bookmyshow": "bookmyshow.com",
 }
 FOLDERS = ("desktop", "documents", "downloads", "pictures", "music", "videos")
 
@@ -100,9 +107,138 @@ _GOODBYE = re.compile(
     r"|that(?:'s| is| will be|'ll be) (?:all|it)(?: for now)?|(?:stop|go|rest) now|go away|dismissed|stand ?by)(?:\W+(?:now|please|thanks|thank you|jarvis))*", re.I)
 
 
+_NEXT_PART = re.compile(r"(?:,? (?:and then|and also|and|then|after that|also)|[,;.]) (?=\S)", re.I)
+
+
+def finished_parts(request: str) -> list[tuple[str, tuple]]:
+    """The first commands of a sentence that is still being spoken: (their words, the action). Only those that are followed by more words, so
+    that they can't change any more. "Open Chrome and set the" gives "open Chrome"."""
+    found, start = [], 0
+    for cut in _NEXT_PART.finditer(request):
+        part, rest = request[start:cut.start()], request[cut.end():]
+        if cut.start() < start or len(rest.split()) < 2:
+            continue
+        steps = parse_steps(part)
+        if not steps or len(steps) != 1:
+            break
+        found.append((part, steps[0]))
+        start = cut.end()
+    return found
+
+
+def waits_for_more(step: tuple[str, dict]) -> bool:
+    """Does what follows often belong to it? "Open YouTube and play lofi" is one thing, not two."""
+    return step[0] == "open_website" and re.search(r"\b(?:youtube|google|amazon|flipkart|wikipedia|spotify|maps)\b", step[1].get("url", ""), re.I) is not None
+
+
+def browser_of(step: tuple[str, dict]) -> str | None:
+    """The browser that was opened, because what follows is meant for it: "open Edge and go to Gmail"."""
+    found = re.fullmatch(_BROWSER, step[1].get("name", ""), re.I) if step[0] == "open_app" else None
+    return found[1].lower() if found else None
+
+
+def without_parts(request: str, done: list[tuple]) -> str | None:
+    """The rest of a sentence after the parts that were done while it was being spoken. None if it doesn't begin with them after all."""
+    parts = finished_parts(request)
+    if len(parts) < len(done) or [step for _, step in parts[:len(done)]] != done:
+        return None
+    end = 0
+    for part, _ in parts[:len(done)]:
+        cut = _NEXT_PART.match(request, end + len(part))
+        end = cut.end()
+    return request[end:]
+
+
 def is_goodbye(text: str) -> bool:
     """Is this cleaned request asking the assistant to stop listening?"""
     return bool(_GOODBYE.fullmatch(text.replace("\u2019", "'").strip(" .!?,")))
+
+
+DRAW_COLORS = ("red", "green", "blue", "yellow", "orange", "purple", "pink", "white", "black", "turquoise")
+_BEHIND = re.compile(r"(?:in|from) the background,? (?:please )?(.+)|(.+?),? (?:in the background|without (?:using |taking |moving )?my mouse|while i (?:do|work on) something else)", re.I)
+
+
+def in_background(request: str) -> tuple[str, str] | None:
+    """(the task, the app or ""): "reply to Maya in the background in Chrome"."""
+    request = request.replace("\u2019", "'").strip(" .!?,")
+    app = re.search(r" in (?:the )?background in ([\w ]+)$", request, re.I)
+    found = _BEHIND.fullmatch(request[:app.start(1) - 4] if app else request)
+    task = found and (found[1] or found[2]).strip(" ,")
+    if not task or len(task.split()) < 2 or is_telling(request) or re.search(r"\b(?:play|music|song|noise|running|colou?r|wallpaper|picture)\b", task, re.I):
+        return None
+    return task, app[1].strip() if app else ""
+
+
+_FIRST = re.compile(r"(?:please )?(?:(always show me first|(?:from now on )?(?:always )?(?:ask|tell|show) me (?:first )?before (?:you (?:do|click) )(?:anything|something|things)|turn on show(?: me)? first|show(?: me)? first (?:mode )?on|(?:from now on )?(?:always )?(?:tell|show) me (?:first )?what you(?:'ll| will|'re going to| are going to) do(?: first| before you do it)?)|"
+                    r"((?:stop|no need to) (?:asking|ask|showing|show) me (?:first|before (?:everything|anything))|(?:just )?do (?:it|things|everything) (?:straight away(?: again)?|without asking(?: me)?(?: first)?)|just do (?:it|things) again|turn off show(?: me)? first|show(?: me)? first (?:mode )?off)|"
+                    r"(?:what would you do if i (?:said|say|asked you to|told you to)|(?:only |just )?show me first(?: how you(?:'d| would))?,?|don't do it(?: yet)?,? (?:but )?(?:just )?(?:tell|show) me how you would) (.+))", re.I)
+
+
+def about_showing_first(request: str) -> tuple[str, str] | None:
+    """("on", ""), ("off", ""), or ("once", what he should only describe)."""
+    found = _FIRST.fullmatch(request.replace("\u2019", "'").strip(" .!?,"))
+    return found and ("on" if found[1] else "off" if found[2] else "once", (found[3] or "").strip(" \"'"))
+
+
+_FRESH = re.compile(r"(?:please )?(?:forget (?:what we (?:just )?(?:talked|spoke|said)(?: about)?|(?:this|our|the) (?:conversation|chat|talk))|clear (?:your|the|this) (?:memory|chat|conversation|context|task memory)(?: of this (?:task|conversation))?|start (?:over|fresh|a new (?:chat|conversation|topic))|new (?:chat|conversation|topic))", re.I)
+
+
+def forgets_talk(request: str) -> bool:
+    return bool(_FRESH.fullmatch(request.strip(" .!?,")))
+
+
+_STOP = re.compile(r"(?:(?:no|okay|hey|jarvis)[ ,]+)*(?:stop|cancel|abort|enough|leave it|that's enough|aapu|aagu|vaddu|chalu)(?: (?:it|that|this|now|please|there|jarvis|working|typing))*", re.I)
+
+
+def is_stop(text: str) -> bool:
+    """Is this only "stop", said while he is working?"""
+    return bool(_STOP.fullmatch(text.replace("\u2019", "'").strip(" .!?,")))
+
+
+_AGAIN = re.compile(r"(?:(?:do|play|press) (?:that|it|this|the same) )?(?:once )?(?:again|once more|one more time)|repeat(?: that| it)?|(?:the )?same again", re.I)
+_MORE = re.compile(r"(?:just )?(?:(a (?:little|bit)|(?:a )?little bit|slightly) )?more(?: please)?|(?:some|even|much|a lot|lots) more|keep going|(?:a (?:little|bit) )?further", re.I)
+_LESS = re.compile(r"(?:just )?(?:(a (?:little|bit)|(?:a )?little bit|slightly) )?less(?: please)?|(?:that's |that was |it's )?(?:a (?:little|bit) )?too (?:much|far)|(?:go )?back a (?:little|bit)|a (?:little|bit) back", re.I)
+
+
+def asks_again(request: str) -> tuple[str, bool] | None:
+    """"Again", "a bit more" or "a bit less", which are about the last thing he did: ("again" | "more" | "less", only a little?)."""
+    request = request.replace("\u2019", "'").strip(" .!?,")
+    if _AGAIN.fullmatch(request):
+        return "again", False
+    for pattern, way in ((_MORE, "more"), (_LESS, "less")):
+        if pattern.fullmatch(request):
+            return way, bool(re.search(r"\b(?:little|bit|slightly)\b", request, re.I))
+    return None
+
+
+_THING = r"(?:the |my |a |an )?(.+?)"
+_SHOW_HOW = re.compile(r"(?:can you |could you |please |jarvis )*(?:(?:show|teach|tell) me (?:how (?:to|i can|do i|can i)|the way to)|guide me (?:through|to|on how to)|walk me through(?: how to)?|help me (?:learn|find out) how to) (.+?)(?: (?:myself|by myself|step by step))?", re.I)
+_HOW_DO_I = re.compile(r"how (?:do|can|would|should|could) (?:i|you|we) (.+)|how to (.+)|what do i (?:click|press|do) to (.+)|where do i (?:click|go|press) to (.+)", re.I)
+_WHERE = re.compile(rf"(?:where(?:'s| is| are)|where (?:do|can) i (?:find|see)|show me where|point (?:me )?(?:to|at)|show me) {_THING}(?: (?:is|are))?(?: on (?:the|my|this) (?:screen|page))?", re.I)
+_PART = re.compile(r"\b(?:buttons?|icons?|settings?|options?|menus?|tabs?|switch|checkbox|link|field|box|toggle|search bar|address bar|toolbar|ribbon|taskbar)\b", re.I)
+_ON_PC = re.compile(r"\b(?:wallpaper|themes?|fonts?|text|browser|chrome|edge|firefox|word|excel|powerpoint|outlook|gmail|email|whatsapp|youtube|spotify|instagram|teams|zoom|onedrive|google|drive|docs|account|password|"
+                    r"bookmarks?|history|tabs?|downloads?|screen|monitor|mouse|touchpad|keyboard|language|printers?|print|scan|usb|camera|mic|taskbar|start menu|shortcut|cursor|pointer|notifications?|extensions?|zoom|page|pages|"
+                    r"document|pdf|slide|slides|table|cell|column|row|copy|paste|screenshot|button|menu|icon|playlist|subtitles|captions|quality|dark mode|light mode|update|updates|install|uninstall|zip|unzip|website|link|cookies|cache)\b", re.I)
+
+
+def asks_to_show(request: str) -> tuple[str, str] | None:
+    """Should he point at it, so that the user can do it? ("how", the task) or ("where", the thing). "How do I cook rice" is only a question."""
+    request = request.partition(" (translated from")[0].replace("\u2019", "'").strip(" .!?,")
+    if is_telling(request) or is_to_others(request):
+        return None
+    if found := _SHOW_HOW.fullmatch(request):
+        task = found[1]
+        return ("how", task) if _about_pc(task) else None
+    if (found := _WHERE.fullmatch(request)) and _PART.search(found[1]) and not re.search(r"\b(?:nearest|near me|in (?:the )?(?:city|town|world))\b", request, re.I):
+        return "where", found[1]
+    if found := _HOW_DO_I.fullmatch(request):
+        task = next(filter(None, found.groups()))
+        return ("how", task) if _about_pc(task) else None
+    return None
+
+
+def _about_pc(task: str) -> bool:
+    return any(rule.search(task) for rule in (_ON_PC, _PART, _SURELY_PC, _MAYBE_PC))
 
 
 def address(reply: str, name: str) -> str:
@@ -232,11 +368,72 @@ def _go(m):
         ("window_action", {"action": "switch_to", "name": m[1]})
 
 
+def _into_claude(m):
+    """"Put this assignment in Claude and finish it": the text of the page goes along. "Open my essay in Claude" is about a file, so not here."""
+    what, wish = (m[1] or "").strip(), (m[2] or "").strip()
+    if not re.search(r"\b(?:this|that|here|there|screen)\b", m[0], re.I) and not re.fullmatch(r"(?:assignment|question|questions|page|article|text|problem|it|homework)s?", what, re.I):
+        return None
+    thing = re.sub(r"\b(?:here|there|this|that)\b", "", what).strip() or "text"
+    thing = "text" if thing in ("it", "page") else thing
+    if not wish:
+        return "ask_claude", {"question": f"Help me with this {thing}", "with_page": True}
+    wish = re.sub(r"^(?:ask|tell) (?:him |it |claude )?(?:to )?", "", wish, flags=re.I)
+    wish = re.sub(r"\b(?:it|this|that)\b", f"this {thing}", re.sub(r" for me$", "", wish, flags=re.I), count=1)
+    return "ask_claude", {"question": f"{wish[:1].upper()}{wish[1:]} for me", "with_page": True}
+
+
 def _wireless(device, state):
     return "switch_wireless", {"device": device.lower().replace("-", ""), "on": state.lower() == "on"}
 
 
 _BROWSER = r"(?:microsoft |google |mozilla )?(edge|chrome|firefox|brave)"
+
+
+# Names that make sense before the verb, as in Telugu: "Microsoft Edge close" was heard as "Microsoft Edge & Close", and he opened it first.
+_NAMES = [*(name for name in SITES if len(name) > 3), "microsoft edge", "edge", "google chrome", "chrome", "firefox", "brave", "word", "excel", "powerpoint", "notepad", "calculator", "settings", "spotify", "whatsapp", "telegram", "camera", "file explorer",
+          "vs code", "visual studio code", "zoom", "teams", "outlook", "onenote", "paint", "photos", "task manager"]
+_WEB_APPS = {"whatsapp": "web.whatsapp.com", "telegram": "web.telegram.org", "spotify": "open.spotify.com", "teams": "teams.microsoft.com", "microsoft teams": "teams.microsoft.com", "outlook": "outlook.live.com", "notion": "notion.so",
+             "discord": "discord.com", "canva": "canva.com", "figma": "figma.com", "zoom": "zoom.us", "word": "word.cloud.microsoft", "excel": "excel.cloud.microsoft", "powerpoint": "powerpoint.cloud.microsoft"}  # Apps that also work in a browser, if one is named.
+_THAT_ONE = r"(?:the |my )?(?:microsoft |google |mozilla )?(?:edge|chrome|firefox|brave)(?: browser)?"
+_WEB = ("open_website", "web_search")
+_NOT_THERE = re.compile(rf"[ ,.]*\b(?:(?:and|but) )?(?:(?:not|never) (?:(?:in|on|with|using|from) )?|(?:instead of|rather than) (?:in |on |using )?|(?:don't|do not|never) (?:use|open|want|need)(?: it| that| them)?(?: (?:in|on|with))? )"
+                        rf"{_THAT_ONE}\b[ ,.]*(?:but )?", re.I)
+_THERE = re.compile(rf"[ ,]*\b(?:only |just )?(?:in|on|with|using|inside|through|via) ({_THAT_ONE})(?: itself| only| alone| app)?\b[ ,]*", re.I)
+_USING = re.compile(rf"(?:use|using|with) ({_THAT_ONE}),? (?:to |and |for )?(?=\w)", re.I)
+_ALONE = re.compile(rf"(?:(?:no|sorry)[, ]+)?(?:i (?:said|meant|want(?:ed)?|told you)(?: to)?(?: (?:open|do|show|play|have))?(?: (?:it|that|this|them))?|(?:open|do|show|play|search|put|try)(?: (?:it|that|this|them))(?: again)?)?[ ,]*(?:in |on |with |using )?({_THAT_ONE})(?: itself| only)?", re.I)
+_ABOUT_BROWSERS = re.compile(r"\b(?:how|why|what|which|type|write|say|settings?|extensions?|bookmarks?|history|cookies|passwords?|cache|default|always|from now on)\b", re.I)
+
+
+def _short(browser: str) -> str:
+    return re.search(r"edge|chrome|firefox|brave", browser, re.I)[0].lower()
+
+
+def which_browser(request: str) -> tuple[str | None, str]:
+    """(browser, the request without it): "open Classroom in Chrome, not in Edge" is ("chrome", "open Classroom"). The browser is None if it
+    isn't said where to open something, and the request comes back unchanged if no browser matters."""
+    text = request.replace("\u2019", "'").strip()
+    if not re.search(r"edge|chrome|firefox|brave", text, re.I) or _ABOUT_BROWSERS.search(text):
+        return None, request
+    plain = re.sub(r"\s+", " ", _NOT_THERE.sub(" ", text)).strip(" ,.")
+    if not plain:
+        return None, request  # "Don't open Edge".
+    found = _THERE.findall(plain)
+    if len(found) == 1:
+        rest = re.sub(r"\s+", " ", _THERE.sub(" ", plain)).strip(" ,.")
+        return (_short(found[0]), rest) if len(rest.split()) > 1 else (None, plain)
+    if using := _USING.match(plain):
+        return _short(using[1]), plain[using.end():].strip()
+    return None, plain if plain != text else request
+
+
+def other_browser(request: str) -> str | None:
+    """Is this only about which browser: "in Chrome", "I said Chrome, not Edge", "open it in Chrome"? "Open Chrome" alone means the app."""
+    text = request.replace("\u2019", "'").strip(" .,!")
+    plain = re.sub(r"\s+", " ", _NOT_THERE.sub(" ", text)).strip(" ,.")
+    found = _ALONE.fullmatch(plain)
+    if not found or re.fullmatch(_THAT_ONE, plain, re.I) and plain == text:
+        return None
+    return _short(found[1])
 
 
 def _site(name: str) -> str | None:
@@ -297,7 +494,7 @@ def _rules(kind: str, words: str) -> list:
         (rf"(?:set |change |turn |put |make )?(?:the |my )?{words}(?: level)?(?: up| down)?(?: to| at| on)?(?: the| its)? {named}(?: level| volume| brightness)?", _named_level(kind)),
         (rf"(?:set |give me |i want )?(?:the )?{named} {words}", _named_level(kind)),
         (rf"(?:turn |put |set |crank )?(?:the |my )?{words} (?:all the way|fully|completely) (up|down)|(?:turn|crank) (up|down) (?:the |my )?{words} (?:all the way|fully|completely)", _named_level(kind)),
-        (rf"(?:set |change |turn |put )?(?:the )?{words}(?: level)? ?(?:to|at)? ?(\d+) ?(?:%|percent)?", _level(kind)),
+        (rf"(?:set |change |turn |put |make |keep )?(?:the |my )?{words}(?: level)? ?(?:to|at)? ?(\d+) ?(?:%|percent)?", _level(kind)),
         (rf"(?:turn |bring )?(?:(?:the |my )?{words} (?:up|down)|(?:up|down) (?:the |my )?{words}) to (\d+) ?(?:%|percent)?", _level(kind)),
         (rf"(?:turn )?(?:the )?{words} (?P<way>up|down)(?: by (?P<by>\d+))?(?: ?%| percent)?", _step(kind)),
         (rf"turn (?P<way>up|down) (?:the )?{words}(?: by (?P<by>\d+))?(?: ?%| percent)?", _step(kind)),
@@ -352,6 +549,42 @@ def _page(page):
     return lambda m: ("open_settings", {"page": page})
 
 
+_IT = re.compile(rf"(?:okay |now )?(?:move|push|shift) (?:it|that|this)(?: (?:a (?:bit|little)|more|further))*(?: to the)? (left|right|up|down)(?: (?:a (?:bit|little)|more))?|make (?:it|that|this)(?: (?:a (?:bit|little)|much))? (bigger|larger|smaller|{'|'.join(DRAW_COLORS)})|"
+                 r"(erase|remove|delete|undo|copy|cut|paste|hide) (?:it|that|this)", re.I)
+
+
+def about_mark(request: str) -> tuple[str, dict] | None:
+    """"Move it to the left", "make it red": right after drawing, that is about the drawing."""
+    found = _IT.fullmatch(request.replace("\u2019", "'").strip(" .!?,"))
+    if not found:
+        return None
+    way, look, what = (part and part.lower() for part in found.groups())
+    if look in DRAW_COLORS:
+        return "change_drawing", {"action": "color", "color": look}
+    return "change_drawing", {"action": way or {"larger": "bigger"}.get(look, look) or {"remove": "erase", "delete": "erase", "undo": "erase"}.get(what, what)}
+
+
+def _wait_for(m):
+    what = (m[m.lastindex] or "").strip()
+    if m.lastindex == 3:  # "Watch the progress bar and tell me when it is full."
+        what = re.sub(r"^(?:it|this|that)\b", m[2], what, flags=re.I)
+    return "watch_for", {"what": re.sub(r"^(?:it|this)(?:'s| is) (?=done|finished|ready|complete|over|loaded)", "the thing on the screen that is running is ", what)}
+
+
+def _write_it(m):
+    here = re.search(r",? (?:right )?here$|,? (?:in|into) (?:this|the open) (?:window|document|file)$", m[1], re.I)
+    return "write_document", {"what": m[1][:here.start()] if here else m[1], **({"where": "here"} if here else {})}
+
+
+def _event(m):
+    title, when = next(((m[n], m[n + 1]) for n in (1, 3, 5) if m[n]), (None, None))
+    return "add_event", {"title": title, "when": re.sub(r"^(?:for|on) ", "", when)}
+
+
+def _colored(color):
+    return {"color": color.lower()} if color else {}
+
+
 def _off_later(m):
     minutes = round(_seconds(m[2], m[3]) / 60)
     return "power", {"action": "restart" if m[1].lower().startswith(("re", "rest")) else "shutdown", **({"minutes": minutes} if minutes else {})}
@@ -361,7 +594,72 @@ _A_TIME = r"((?:half past |quarter (?:past|to) )?\d{1,2}(?:[: .]\d{2})?(?: ?o'?c
 _BOX = r"(?:(?:this|the|that|my|current) )*(?:window|app|screen|it|this|that)"
 
 # Free-text commands: these may contain "and" or commas.
+# What follows "play" but isn't the name of a song or video.
+_NO_SONG = re.compile(r"(?:(?:the )?(?:video|song|number)? ?(?:number )?\d+|(?:the|a|an|this|that|my|your|some|any|more|another|other)? ?(?:it|this|that|them|these|those|one|ones|video|videos|song|songs|music|something|anything|else|game|games|chess|cricket|football|carrom|cards|again|now|pause|sound|audio|tab|clip|role|part|along|safe|fair|dead|time)"
+                      r"|with .+|outside|(?:the )?(?:first|second|third|fourth|fifth|\d+(?:st|nd|rd|th)|last|next|previous|same|other)\b.*|.*\b(?:on|in|through|to|from|over) (?:the |my |your )?(?:spotify|head(?:phones?|sets?)|ear\w*|speakers?|tv|phone|bluetooth|netflix|prime(?: video)?|hotstar|jio\w*|amazon|instagram|gaana|wynk|vlc)\b.*"
+                      r"|.*\b(?:loud|louder|volume|this|that|here|there)\b.*)", re.I)
+
+
+def _play(match) -> tuple[str, dict] | None:
+    """"Play Srivalli": found on YouTube, and started."""
+    asked = re.sub(r" (?:on|in|from) (?:the )?you ?tube\W*$", "", match[1].strip(), flags=re.I)
+    asked = re.sub(r"(?: (?:again|once more|one more time|now|please|for me))+[\s.,!?]*$", "", asked, flags=re.I)  # "The video again" is no name.
+    what = re.sub(r"^(?:the )?(?:song|video) (?:called |named )?(?=\S)|^(?:some|a|an|the) (?=\S)|[\s.,!?]+$", "", asked, flags=re.I).strip()
+    return ("web_search", {"query": what, "site": "youtube", "play": True}) if what and not _NO_SONG.fullmatch(asked) and len(what.split()) <= 10 else None
+
+
 _TEXT_RULES = [
+    (r"(?:let|allow) (?:my )?claude (?:to )?(?:use|control|ask|talk to) (?:you|jarvis|(?:my|this|the) (?:pc|computer|laptop))|(?:open|turn on) the door for claude", lambda m: ("claude_access", {"on": True})),
+    (r"(?:don't let|stop letting|do not let) (?:my )?claude (?:use|control|ask|talk to) (?:you|jarvis|(?:my|this|the) (?:pc|computer|laptop))(?: any ?more)?|(?:close|turn off) the door for claude", lambda m: ("claude_access", {"on": False})),
+    (r"(?:check|test) yourself|(?:run|do) a (?:self[- ]?(?:check|test)|check ?up)|is everything (?:okay|ok|all right|alright|fine|working) with you|do you (?:work|hear me) (?:properly|well)", lambda m: ("check_yourself", {})),
+    (r"what did you (?:just|last) do|what was the last thing you did|what have you just done", lambda m: ("what_i_did", {"what": "last"})),
+    (r"what (?:did you do|have you done) (?:for me(?: today| so far)?|so far|today)|show (?:me )?(?:your|the) history", lambda m: ("what_i_did", {"what": "all"})),
+    (r"how (?:fast|quick) (?:are|were) you", lambda m: ("what_i_did", {"what": "speed"})),
+    (r"(?:stop|don't|no more) (?:watching|waiting|keeping an eye)(?: (?:for|on))?(?: .+)?|never mind the (?:download|watching)", lambda m: ("change_watches", {"action": "stop"})),
+    (r"what are you (?:waiting|watching) for", lambda m: ("change_watches", {"action": "list"})),
+    (rf"(?:(?:please )?(?:tell|notify|alert|inform) me|let me know|give me a (?:shout|signal)|say something) (?:when|once|as soon as|if) (?!it(?:'s| is) (?:{_A_TIME}|time))(?!(?:my |the )?(?:timer|alarm)|you\b|i\b|we\b|he\b|she\b|they\b)(.+)|(?:keep an eye on|watch) (.+?) and (?:tell me|let me know) (?:when|once|if) (.+)", _wait_for),
+    (r"(?:do (?:some |a bit of )?research (?:on|about|into)|research|read up on|find out (?:everything |more )?about|gather information (?:on|about)) (.+?)(?: and (?:write|make|give me|save|put|create) (?:me )?(?:a |the |it (?:in|into) (?:a )?)?(?:summary|report|document|notes|word|notepad)(?: .+)?)?|"
+     r"(?:look up|search (?:for )?|compare) (.+?) (?:on the (?:web|internet) )?and (?:write|make|give me|save|create) (?:me )?(?:a |the )?(?:summary|report|document|notes)(?: .+)?", lambda m: ("research", {"topic": m[1] or m[2]})),
+    (r"(?:write|draft|compose|create|generate) (?:me )?((?:an? |the )?(?:(?:short|long|brief|detailed|simple|formal|funny|small|little|quick|nice|good|\w+ page|\d+[- ]word|python|javascript|java|c\+\+|html|sql|powershell|c) )*(?:essay|letter|story|report|speech|poem|article|application|paragraph|script|program|function|code|leave letter|cover letter|resume|summary|review|blog post|lesson plan|quiz)(?: (?:about|on|for|to|that|which|of|in|asking|explaining|describing|with) .+)?)", _write_it),
+    (r"(?:draft|prepare|write|compose|start) (?:me )?(?:an? |the )?(?:e-?mail|mail)(?: draft)? (?:in my mail app )?to ([\w.+-]+@[\w.-]+\w|my \w+|\w+)(?:,? (?:saying|that says|about|telling (?:him|her|them)|asking|to say)) (.+?) (?:in my mail app|but don't send it|as a draft)|(?:draft|prepare) (?:me )?(?:an? )?(?:e-?mail|mail) to ([\w.+-]+@[\w.-]+\w|my \w+|\w+)(?:,? (?:saying|that says|about|telling (?:him|her|them)|asking|to say)) (.+)", lambda m: ("draft_email", {"to": m[1] or m[3], "about": m[2] or m[4]})),
+    (r"(?:add|put|enter|write|save) (?:an? (?:event|appointment|meeting|reminder)(?: called)? )?(.+?) (?:to|in|into|on) (?:my |the )?calendar(?:,? (?:for|on|at)?) ?(.+)|schedule (?:an? )?(.+?) (?=(?:for|on|at|tomorrow|today|tonight|next|this|the day)\b)(?:for |on )?(.+?)(?: in my calendar)?|(?:add|put|make|create) (?:an? )?(?:calendar )?(?:event|appointment) (?:called |for |named )?(.+?) (?=(?:on|at|tomorrow|today|tonight|next|this)\b)(.+)", _event),
+    (r"(?=.*\b(?:this|that|here|there|screen|(?:the |my )?(?:assignment|question|page|article|text|problem|homework)s?|it)\b.* claude)(?!open (?:the |my ))(?:put|give|open|paste|take|send|show|add) (?:the |this |that |my )?(.+?)?(?: (?:that(?:'s| is) )?(?:right )?(?:here|there|on (?:the|my) screen))? (?:in|into|to|with) claude(?: app)?(?:,? (?:and|to|so (?:it|he) can) (.+))?", _into_claude),
+    (rf"(?:(?:from now on|always|please)[, ]+)*(?:open|use) (?:(?:all|every|my) )*(?:web ?sites?|web ?pages?|links?|pages|everything|it|things)(?: always)? (?:in|with|on) ({_THAT_ONE})(?: (?:from now on|always|only))*"
+     rf"|(?:(?:from now on|always)[, ]+)+(?:use|open) ({_THAT_ONE})(?: (?:only|always|for everything|for (?:all )?(?:web ?)?sites))*|use ({_THAT_ONE}) (?:always|from now on|for everything|for (?:all )?(?:my )?(?:web ?)?sites)|(?:make|set) ({_THAT_ONE}) (?:as )?(?:my |the )?(?:default|main|usual|normal)(?: browser)?",
+     lambda m: ("set_browser", {"browser": _short(next(filter(None, m.groups())))}) if re.search(r"always|from now on|everything|sites|pages|default|main|usual|normal", m[0], re.I) else None),
+    (r"(?:re-?open|open|restore|bring back) (?:the |an? |my )?(?:old|last|closed|previous)(?: closed)? tab(?: again)?|(?:re-?open|open) (?:the )?tab (?:i|that i) (?:just )?closed", _keys("ctrl+shift+t")),
+    (r"(?:turn|switch) (on|off) (?:the |my )?(?:inter)?net|(?:turn|switch) (?:the |my )?(?:inter)?net (on|off)|(?:inter)?net (on|off)", lambda m: _wireless("wifi", m[1] or m[2] or m[3])),
+    (r"(?:put (?:it |the (?:pc|laptop|computer) )?(?:on|in|to) |turn on |go )?silent(?: mode)?(?: on)?", lambda m: ("set_mute", {"muted": True})),
+    (rf"i (?:need|want) (?:to (?:open|see|use) )?(?:the |my )?({'|'.join(sorted((re.escape(name) for name in SITES if len(name) > 3 and name != 'claude'), key=len, reverse=True))})", lambda m: ("open_website", {"url": SITES[m[1].lower()]})),
+    (rf"({'|'.join(sorted((re.escape(name) for name in _NAMES), key=len, reverse=True))}),?(?: and| &)? (close|open)(?: it)?", lambda m: parse(f"{m[2]} {m[1]}")),
+    (r"(?:switch|go|change) to (?:the |my )?(?:next|other|previous|last) window|(?:next|other|previous) window", lambda m: ("press_keys", {"keys": "alt+tab"})),
+    (r"close (?:everything|all(?: of them)?) (?:except|but|apart from|other than)(?: for)? (?:the |my )?(.+)", lambda m: ("close_windows", {"keep": m[1]})),
+    (r"((?:answer|reply|speak|talk|write|say|call|use|keep|be) .+?),? from now on", lambda m: ("standing_wish", {"wish": m[1]})),
+    (r"scroll (up|down) (?:on |in )?(?:this |the )?(?:page|screen|window)|(?:move|slide|pull) (?:this |the )?page (up|down)", lambda m: ("scroll", {"direction": (m[1] or m[2]).lower()})),
+    (r"what (?:have you|did you) (?:just )?(?:done|do) (?:now|just now)", lambda m: ("what_i_did", {"what": "last"})),
+    (r"(?:mark|put|place|show) (?:the |an? )?(arrow|circle|cross|highlight)(?: mark| sign)? (?:on|at|to|around) (.+)", lambda m: ("mark_screen", {"shape": m[1].lower(), "what": m[2]})),
+    (r"(?:from now on|in (?:the )?future)[, ]+(?:please )?(?:always )?(.+)|(?:please )?(always (?:answer|say|use|call|write|reply|speak|open|sign|be|ask|keep|give|tell|show|start|end|make|send|type|add|translate|read|explain)\b.+)", lambda m: ("standing_wish", {"wish": m[1] or m[2]})),
+    (r"(?:when(?:ever)? (?:i'm|i am|we are|you are|you're) (?:in|on|using)|in|on) (gmail|outlook|word|excel|powerpoint|whatsapp|chrome|edge|teams|slack|notepad|instagram|youtube|vs code|discord|telegram)[, ]+(?:please )?(always .+|never .+)", lambda m: ("standing_wish", {"wish": m[2], "app": m[1]})),
+    (r"what are my (?:standing )?(?:wishes|instructions|rules)|(?:list|show|tell me) my (?:standing )?(?:wishes|instructions|rules)", lambda m: ("change_wishes", {"action": "list"})),
+    (r"(?:forget|drop|delete|remove|clear) (all )?(?:of )?my (?:standing )?(?:wishes|instructions|rules)|(?:forget|drop|delete|remove) (?:the|my) (?:standing )?(?:wish|instruction|rule|note) about (.+)", lambda m: ("change_wishes", {"action": "drop", "about": m[2] or "all"})),
+    (r"(?:only look at|look only at|you (?:may|can) only (?:see|look at)) (?:the |my )?(.+?)(?: (?:app|window))?(?: from now on)?", lambda m: ("look_only_at", {"app": m[1]})),
+    (r"(?:look at|you (?:may|can) (?:see|look at)) (?:everything|the whole screen|all (?:apps|windows))(?: again)?", lambda m: ("look_only_at", {"app": "everything"})),
+    (r"(?:clear|remove|erase|delete|wipe|get rid of) (?:all |all of )?(?:the |my |your |those |these )?(?:drawings?|marks?|markings|scribbles|circles and arrows|diagram|sketch(?:es)?)(?: (?:from|on|off) (?:the|my) screen)?|(?:clear|clean|wipe) (?:the |my )?screen", lambda m: ("change_drawing", {"action": "clear"})),
+    (r"(hide|show) (?:the |my )?(?:drawings?|marks|markings)(?: again)?", lambda m: ("change_drawing", {"action": m[1].lower()})),
+    (r"(?:erase|undo|remove|delete) (?:the |that )?(?:last )?(circle|arrow|line|label|box|highlight|underline|cross|mark|sketch)(?: one)?", lambda m: ("change_drawing", {"action": "erase", "which": m[1].lower()})),
+    (r"(?:move|push|shift) (?:the |that |this )?(circle|arrow|line|label|box|highlight|drawing|diagram|mark)(?: (?:a (?:bit|little)|more|further))*(?: to the)? (left|right|up|down)(?: (?:a (?:bit|little)|more))?", lambda m: ("change_drawing", {"action": m[2].lower(), "which": m[1].lower()})),
+    (r"make (?:the |that |this )?(circle|arrow|line|label|box|highlight|drawing|diagram|mark)(?: (?:a (?:bit|little)|much))? (bigger|larger|smaller)", lambda m: ("change_drawing", {"action": "smaller" if m[2].lower() == "smaller" else "bigger", "which": m[1].lower()})),
+    (r"make (?:the |that |this )?(circle|arrow|line|label|box|highlight|drawing|mark) (red|green|blue|yellow|orange|purple|pink|white|black|turquoise)", lambda m: ("change_drawing", {"action": "color", "which": m[1].lower(), "color": m[2].lower()})),
+    (r"(copy|cut) (?:the |that |this )?(circle|arrow|line|label|box|drawing|diagram|mark|sketch)", lambda m: ("change_drawing", {"action": m[1].lower(), "which": m[2].lower()})),
+    (r"paste (?:the |that |my )?(?:circle|arrow|line|label|box|drawing|diagram|mark|sketch)", lambda m: ("change_drawing", {"action": "paste"})),
+    (r"(?:let me draw|i want to draw|start drawing|drawing mode on|turn on drawing(?: mode)?|give me a pen|draw mode)(?: on (?:the|my) screen)?", lambda m: ("draw_by_hand", {"on": True})),
+    (r"(?:stop|finish|end) drawing|(?:i'm |i am )?done drawing|drawing mode off|turn off drawing(?: mode)?", lambda m: ("draw_by_hand", {"on": False})),
+    (r"(?:draw|make|show|sketch)(?: me)? (?:a |the )?(?:small |simple |little |quick )?(?:diagram|chart|drawing|sketch|picture|mind ?map|flow ?chart) (?:of|about|that shows|which shows|showing|for|to explain|explaining)(?: me)? (.+)|(?:explain|show me) (.+) (?:with|in|as) a (?:drawing|diagram|sketch|flow ?chart|picture)", lambda m: ("draw_diagram", {"about": m[1] or m[2]})),
+    (r"(?:draw|put|make) (?:a |an )?(?:(red|green|blue|yellow|orange|purple|pink|white|black|turquoise) )?(circle|box|rectangle|line|cross|underline|highlight)(?: in (?:red|green|blue|yellow|orange|purple|pink|white|black|turquoise))? (?:around|on|over|under|below|through) (.+?)(?: in (red|green|blue|yellow|orange|purple|pink|white|black|turquoise))?", lambda m: ("mark_screen", {"shape": {"rectangle": "box"}.get(m[2].lower(), "underline" if m[2].lower() == "line" else m[2].lower()), "what": m[3], **_colored(m[1] or m[4])})),
+    (r"(circle|underline|highlight|cross out|box in) (?!of\b|back\b|around\b)(.+?)(?: in (red|green|blue|yellow|orange|purple|pink|white|black|turquoise))?", lambda m: ("mark_screen", {"shape": {"cross out": "cross", "box in": "box"}.get(m[1].lower(), m[1].lower()), "what": m[2], **_colored(m[3])})),
+    (r"(?:draw|put|make) (?:a |an )?(?:(red|green|blue|yellow|orange|purple|pink|white|black|turquoise) )?(arrow|line) from (.+?) to (.+?)(?: in (red|green|blue|yellow|orange|purple|pink|white|black|turquoise))?", lambda m: ("mark_screen", {"shape": m[2].lower(), "what": m[3], "to": m[4], **_colored(m[1] or m[5])})),
+    (r"(?:draw|put|make) (?:a |an )?(?:(red|green|blue|yellow|orange|purple|pink|white|black|turquoise) )?arrow (?:to|at|on|pointing (?:to|at)|towards) (.+?)(?: in (red|green|blue|yellow|orange|purple|pink|white|black|turquoise))?|point (?:a |an )?arrow (?:to|at) (.+)", lambda m: ("mark_screen", {"shape": "arrow", "what": m[2] or m[4], **_colored(m[1] or m[3])})),
+    (r"label (.+?) (?:as|with) (.+)|(?:write|put) (?:the words? |a label )?(.+) (?:next to|beside|near) (.+) on (?:the|my) screen", lambda m: ("mark_screen", {"shape": "label", "what": m[1] or m[4], "words": m[2] or m[3]})),
     (rf"(?:let me know|tell me|warn me|remind me) (?:when|once) it(?:'s| is) {_A_TIME}", lambda m: ("set_alarm", {"time": m[1], "message": f"It's {m[1]} now"})),
     (rf"(?:please )?(?:wake me(?: up)?|(?:i (?:need|have|want) to|i must) (?:be up|get up|wake up))(?: at| by)? {_A_TIME}|(?:set |put |make )?(?:an? |the |my )?alarm(?: at| for| to)* {_A_TIME}|(?:set |put )?(?:an? )?{_A_TIME} alarm", 
      lambda m: ("set_alarm", {"time": f"{m[1]} in the morning" if m[1] and not re.search(r"[ap]\.? ?m\b|noon|night|even|morning", m[1], re.I) else m[1] or m[2] or m[3]})),
@@ -397,16 +695,20 @@ _TEXT_RULES = [
     (r"(?:will|is) it (?:going to )?(?:rain|snow|be (?:hot|cold|sunny)|raining|cold|hot)(?: outside)?(?: in (?P<place>.+?))?(?: (?:today|tomorrow))?", _forecast),
     (r"(move|copy) (?!on\b|over\b|that\b|this\b|it\b)(?:the |my )?(?:file |folder )?(.+?) (?:to|into|in) (?:the |my )?(.+?)(?: folder)?", lambda m: ("organize_file", {"action": m[1].lower(), "name": m[2], "to": m[3]})),
     (r"rename (?:the |my )?(?:file |folder )?(?!this\b|that\b|it\b)(.+?) (?:to|as) (.+)", lambda m: ("organize_file", {"action": "rename", "name": m[1], "to": m[2]})),
+    (r"(?:put|move) (?:them|(?:all )?(?:the |my |those |these )?files|everything) back(?: (?:where|to where|how) (?:they|it) (?:was|were)(?: before)?)?|undo (?:the |that )?(?:sorting|moving|move)|un-?sort (?:them|the files)", lambda m: ("put_files_back", {})),
     (r"install (?:the )?(.+?)(?: app| program)?", lambda m: ("install_app", {"name": m[1]})),
     (r"uninstall (?:the )?(.+?)(?: app| program)?", lambda m: ("uninstall_app", {"name": m[1]})),
     (r"(?:force (?:close|quit)|kill|end) (?!it\b|this\b|the (?:call|meeting|show)\b)(?:the )?(.+?)(?: app)?", lambda m: ("force_close", {"name": m[1]})),
     (r"(?:my city is|i live in|set my city to) (.+)", lambda m: ("set_city", {"city": m[1]})),
+    (r"write (?:a |down a )?note(?: that|:|,)? (?!to\b|for\b|about\b|on\b|in\b)(.+)", lambda m: ("take_note", {"note": m[1]})),
     (r"(?:type|write(?! (?:an?|the|my|this|that|to|back|me|down)\b)) (.+)", lambda m: ("type_text", {"content": m[1]})),
     (r"(?:take a note|make a note|note down|note)(?: that)?:? (.+)", lambda m: ("take_note", {"note": m[1]})),
-    (r"(?:open|go to|launch|start) (?:up )?youtube,? (?:and then|and|then|to) (?:search(?: for)?|play|find|look for|look up) (?!(?:the |a |any )?(?:first|second|third|last|next|top|video|videos|it)\b)(.+)",
-     lambda m: ("web_search", {"query": re.sub(r"^(?:me )?some (?=\w)", "", m[1], flags=re.I), "site": "youtube"})),
+
+    (r"(?:open|go to|launch|start) (?:up )?youtube,? (?:and then|and|then|to) (search(?: for)?|play|find|look for|look up) (?!(?:the |a |any )?(?:first|second|third|last|next|top|video|videos|it)\b)(.+)",
+     lambda m: ("web_search", {"query": re.sub(r"^(?:me )?some (?=\w)", "", m[2], flags=re.I), "site": "youtube", **({"play": True} if m[1].lower() == "play" else {})})),
     (r"(?:search|look) (?:on )?youtube for (.+)", lambda m: ("web_search", {"query": m[1], "site": "youtube"})),
-    (r"(?:search(?: for)?|play|find) (.+) on youtube", lambda m: ("web_search", {"query": m[1], "site": "youtube"})),
+    (r"(?:search(?: for)?|find) (.+) on youtube", lambda m: ("web_search", {"query": m[1], "site": "youtube"})),
+    (r"play (?:me )?(?:some )?(.+?)(?: songs?)? on youtube", lambda m: ("web_search", {"query": m[0][5:-11] if not re.match(r"(?:me |some )", m[0][5:], re.I) else m[1], "site": "youtube", "play": True})),
     (r"(?:search(?: the web| google| online)?(?: for)?|google) (.+)", lambda m: ("web_search", {"query": m[1]})),
     (rf"(?:(?:set|start|put|check) )?(?:a |an |the )?timer (?:for|of) {_DURATION}", lambda m: ("set_timer", {"seconds": _seconds(m[1], m[2])})),
     (rf"set (?:a |an )?(\d+)[ -](second|minute|hour)s? timer", lambda m: ("set_timer", {"seconds": _seconds(m[1], m[2])})),
@@ -431,7 +733,7 @@ _RULES = [
     (r"(?:go to |switch to )?(?:the )?next (?:virtual )?desktop", _keys("ctrl+win+right")), (r"(?:go to |switch to )?(?:the )?previous (?:virtual )?desktop", _keys("ctrl+win+left")),
     (r"close (?:this |the )?(?:virtual )?desktop", _keys("ctrl+win+f4")), (r"show (?:me )?(?:all )?(?:my |the )?(?:open )?windows", _keys("win+tab")),
     # In the browser, and most other apps.
-    (r"zoom in(?: a (?:bit|little))?(?: more)?", _keys("ctrl+plus")), (r"zoom out(?: a (?:bit|little))?(?: more)?", _keys("ctrl+minus")), (r"(?:reset|undo) (?:the )?zoom|normal zoom|zoom (?:to )?100(?: ?%| percent)?", _keys("ctrl+0")),
+    (r"zoom(?: in)?(?: a (?:little )?(?:bit|little))?(?: more)?", _keys("ctrl+plus")), (r"zoom out(?: a (?:bit|little))?(?: more)?", _keys("ctrl+minus")), (r"(?:reset|undo) (?:the )?zoom|normal zoom|zoom (?:to )?100(?: ?%| percent)?", _keys("ctrl+0")),
     (r"(?:refresh|reload)(?: (?:the|this|that))?(?: page| site| website| tab| it)?", _keys("f5")), (r"(?:go|take me|bring me)(?: (?:a|one) page)? back(?: (?:a|one) page| to the (?:last|previous) page)?|previous page", _keys("alt+left")), (r"go forward(?: (?:a|one) page)?", _keys("alt+right")),
     (r"(?:go to |switch to |open )?(?:the )?next tab", _keys("ctrl+tab")), (r"(?:go to |switch to |open )?(?:the )?(?:previous|last) tab|go back (?:a|one) tab", _keys("ctrl+shift+tab")),
     (r"(?:re-?open|restore|bring back|open)(?: the)?(?: last)?(?: closed)? tab(?: (?:that )?i(?:'ve| have)? just closed| again)?", _keys("ctrl+shift+t")), (r"(?:bookmark|save) this (?:page|site|website|tab)|add (?:this|it) to (?:my )?(?:bookmarks|favou?rites)", _keys("ctrl+d")),
@@ -467,7 +769,10 @@ _RULES = [
     (r"(?:what(?:'s| is) |tell me |show me )?(?:my |the )?(?:pc's |computer's )?ip(?: address)?", lambda m: ("system_info", {"what": "ip"})),
     (r"how long (?:has|is) (?:my|the|this) (?:pc|computer|laptop) (?:been )?(?:on|running|up)|(?:pc |system |computer )?up ?time", lambda m: ("system_info", {"what": "uptime"})),
     (r"(?:how fast is|test|check)(?: my| the)? (?:internet|wi-?fi|connection)(?: speed)?", lambda m: ("open_website", {"url": "fast.com"})),
-    (r"(shut ?down|turn off|power off|restart|reboot)(?: (?:the|my|this))?(?: (?:pc|computer|laptop))? (?:in|after) (?:(\d+)|an?) (minute|hour)s?", _off_later),
+    (r"(shut ?down|turn off|switch off|power off|restart|reboot)(?: (?:the|my|this))?(?: (?:pc|computer|laptop))? (?:in|after) (?:(\d+)|an?) (minute|hour)s?", _off_later),
+    (r"(turn|switch|shut|power) (?:the|my|this) (?:pc|computer|laptop) (?:off|down) (?:in|after) (?:(\d+)|an?) (minute|hour)s?", _off_later),
+    (r"(?:turn|switch|shut|power) (?:the|my|this) (?:pc|computer|laptop) (?:off|down)", lambda m: ("power", {"action": "shutdown"})),
+    (r"(?:turn|switch) (?:(?:the |my )?(?:volume|sound|audio) off|off (?:the |my )?(?:volume|sound|audio))", lambda m: ("set_mute", {"muted": True})),
     (r"hibernate(?: (?:the|my))?(?: (?:pc|computer|laptop))?", lambda m: ("power", {"action": "hibernate"})),
     (rf"(?:turn|switch) (on|off) {_FINGERS}", lambda m: ("finger_control", {"on": m[1].lower() == "on"})),
     (rf"(?:turn|switch) {_FINGERS} (on|off)", lambda m: ("finger_control", {"on": m[1].lower() == "on"})),
@@ -476,7 +781,7 @@ _RULES = [
     (r"(?:turn|switch) (?:off (?:the |my )?(?:camera|webcam)|(?:the |my )?(?:camera|webcam) off)", lambda m: ("finger_control", {"on": False})),
     (rf"(?:i want to |i'd like to |let me |i'll )?(?:use|(?:control|move) (?:the |my )?(?:screen|pc|computer|laptop|mouse|pointer|cursor) (?:with|using)) {_WITH_HANDS}(?: to control (?:the |my )?(?:screen|pc|computer|laptop|mouse))?",
      lambda m: ("finger_control", {"on": True})),
-    *_rules("volume", "(?:volume|sound)"),
+    *_rules("volume", "(?:volume|sound|audio)"),
     *_rules("brightness", "(?:screen )?brightness"),
     (r"(?:make it |a bit )?(?P<way>louder|quieter)", _step("volume")),
     (r"(?:make (?:it|the screen) )?(?P<way>brighter|dimmer)", _step("brightness")),
@@ -531,6 +836,7 @@ _RULES = [
      lambda m: ("system_info", {"what": "battery"})),
     (r"(?:open|launch|start|run) (.+)", _open),
     (r"(youtube|gmail|instagram|netflix|whatsapp|spotify)", _open),  # Just the name.
+    (r"(?:play|listen to|start playing|put on the song|i want to (?:hear|listen to|watch)) (?:me )?(.+)", _play),
 ]
 _TEXT_RULES = [(re.compile(p, re.I | re.S), build) for p, build in _TEXT_RULES]
 _RULES = [(re.compile(p, re.I), build) for p, build in _RULES]
@@ -548,9 +854,33 @@ def has_steps(request: str) -> bool:
 
 def parse_steps(text: str) -> list[tuple[str, dict]] | None:
     """Like parse, but also understands "open Edge and open YouTube", as long as every part is clear on its own."""
+    browser, plain = which_browser(text)
+    if plain != text:
+        steps = _several(plain)
+        if not browser:
+            return steps
+        if steps and any(name in _WEB for name, _ in steps):
+            return [(name, {**args, "browser": args.get("browser") or browser}) if name in _WEB else (name, args) for name, args in steps]
+        if steps and steps[0][0] == "open_app":
+            site = _WEB_APPS.get(steps[0][1]["name"].lower())
+            return [("open_website", {"url": site, "browser": browser})] if site and len(steps) == 1 else None  # The AI finds others, and they still open in that browser.
+        if steps and len(steps) == 1 and steps[0][0] == "press_keys" and steps[0][1]["keys"].startswith("ctrl"):  # "A new tab in Chrome".
+            return [("window_action", {"action": "switch_to", "name": browser.capitalize()}), *steps]
+    return _several(re.sub(r" (?:in|on|with) (?:the |my |a )?(?:web |internet )?browser$", "", text, flags=re.I))
+
+
+def _several(text: str) -> list[tuple[str, dict]] | None:
     known = parse(text)
     if known:
         return [known]
+    if tab := re.match(r"(?:open )?(?:a )?new tab(?: and| then|,)+ ", text, re.I):  # A website or a search opens in a new tab anyway.
+        steps = _several(clean(text[tab.end():]))
+        if steps and steps[0][0] in _WEB:
+            return steps
+    if page := re.fullmatch(r"open (?:the |windows )?settings (?:and|then) (?:go to|open|show(?: me)?)(?: the)? ([\w -]+?)(?: settings| page)?", text, re.I):
+        from .actions import SETTINGS_PAGES
+        name = page[1].lower().replace("wi-fi", "wifi").replace(" ", "_")
+        return [("open_settings", {"page": name})] if name in SETTINGS_PAGES else None
     for join in _JOIN.finditer(text):
         first, rest = parse(text[:join.start()]), clean(text[join.end():])
         if not first or not rest or first[0] not in _ANYWHERE | _BEFORE_OPENING:

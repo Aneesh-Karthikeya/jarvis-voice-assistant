@@ -63,7 +63,7 @@ class DictionaryTests(unittest.TestCase):
             self.assertIsNone(telugu.by_heart(said), said)
 
     def test_one_unknown_word_is_enough_to_leave_it(self):
-        for said in ("తలుపు మూసెయ్యి", "పుస్తకం తెరువు", "ఫ్యాన్ ఆపు", "లైట్ ఆఫ్ చెయ్యి", "టీవీ సౌండ్ తగ్గించు", "వర్డ్ మూసెయ్యి వద్దు", "ఫోన్ లాక్ చెయ్యి", "సౌండ్ ఎక్కువగా ఉంది", "క్రోముల్లో కొత్త టాబ్ ఓపెన్ చెయ్యి", "పాట బాగుంది", ""):
+        for said in ("తలుపు మూసెయ్యి", "పుస్తకం తెరువు", "ఫ్యాన్ ఆపు", "లైట్ ఆఫ్ చెయ్యి", "టీవీ సౌండ్ తగ్గించు", "వర్డ్ మూసెయ్యి వద్దు", "ఫోన్ లాక్ చెయ్యి", "సౌండ్ ఎక్కువగా ఉంది", "క్రోముల్లో కొత్త చీర ఓపెన్ చెయ్యి", "పాట బాగుంది", ""):
             self.assertIsNone(telugu.by_heart(said), said)
 
     def test_off_is_never_taken_for_lock(self):
@@ -82,6 +82,53 @@ class AnswerTests(unittest.TestCase):
         self.assertIsNone(telugu.answer("It's 21 degrees now in Hyderabad"))
         self.assertIn("80", telugu.answer("Battery is at 80 percent"))
         self.assertNotEqual(telugu.answer("Battery is at 80 percent"), telugu.answer("Battery is at 80 percent, charging"))
+
+
+class NearlyTests(unittest.TestCase):
+    """Commands that the ear wrote down a little bent, and talk that only looks like one."""
+
+    def test_bent_commands(self):
+        for words, english in {"క్రోము కు లోదు చెయి": "close chrome", "క్రో్ క్లోజ్ చెయ": "close chrome", "బయట్ నేర్ తగ్గించు": "brightness down", "వైప్ప ఆప చెయ్యి": "turn off wifi", "యూట్యూబ్ ఓపన్ చెయి": "open youtube", "మ్యూట్ చెయ్యి": "mute"}.items():
+            self.assertEqual(telugu.nearly(words), english, words)
+
+    def test_ordinary_talk(self):
+        for words in ("నేను అన్నం తింటున్నాను", "రేపు కాలేజీకి వెళ్ళాలి", "తలుపు మూసెయ్యి", "తలుపు క్లోజ్ చెయ్యి", "పుస్తకం తెరువు", "ఫోన్ చెయ్యి", "ఫోన్ ఆఫ్ చెయ్యి", "పని చెయ్యి", "అన్నం పెట్టు", "వంట చెయ్యి", "ఫ్యాన్ ఆఫ్ చెయ్యి", "లైట్ ఆన్ చెయ్యి", "డోర్ ఓపెన్ చెయ్యి", "బుక్ ఓపెన్ చెయ్యి"):
+            self.assertIsNone(telugu.nearly(words), words)
+
+    def test_the_name_has_to_fit_and_not_only_the_verb(self):
+        for words in ("అటెండెన్స్ ఓపెన్ చెయ్యి", "ప్రాజెక్ట్ టీం ఓపెన్ చెయ్యి", "డ్రాఫ్ట్స్ ఓపెన్ చెయి", "మాయా మెయిల్ ఓపెన్ చెయ్యి", "ఖిస్తరీ ఓపెన్ చెయ్యి", "కిస్సిక్ సాంగ్ ప్లే చెయ్యి", "యూనిట్ టూ ఓపెన్ చెయ్యి"):
+            self.assertIsNone(telugu.nearly(words), words)  # They opened Edge, the settings, Gmail, Instagram and YouTube, or played the next song.
+        for words, english in {"క్రోన్ ఓపెన్ చెయ్యి": "open chrome", "వాట్సా ఓపెన్ చెయి": "open whatsapp", "నెక్ట్ సాంగ్ ప్లే చెయ్యి": "next song"}.items():
+            self.assertEqual(telugu.nearly(words), english, words)
+
+    def test_new_words(self):
+        for words, english in {"మళ్ళీ చెయ్యి": "again", "అన్ని విండోలు మూసెయ్యి": "close all windows", "డ్రాయింగ్ తీసెయ్యి": "clear the drawing"}.items():
+            self.assertEqual(telugu.by_heart(words), english, words)
+
+
+class BrowserTests(unittest.TestCase):
+    """What the user really said on 26 December 2026, as his ear wrote it down."""
+
+    def test_which_browser(self):
+        for words, found in {"గూగుల్ క్రోమ్ంలోనే గూగుల్ క్లాస్రూమ్ ఓపెన్ చెయి": ("chrome", "గూగుల్ క్లాస్రూమ్ ఓపెన్ చెయి"), "గూగుల్ క్రోమ్లో ఓపెన్ చే గూగుల్ క్లాస రూమ్ మైక్రోసాఫ్ట్ ఎడ్జ్లో కాదు": ("chrome", "గూగుల్ క్లాస రూమ్ ఓపెన్ చే"),
+                             "ఎడ్జ్ వద్దు క్రోమ్ ఓపెన్ చెయ్యి": (None, "క్రోమ్ ఓపెన్ చెయ్యి"), "క్రోమ్ క్లోజ్ చెయ్యి": (None, "క్రోమ్ క్లోజ్ చెయ్యి")}.items():
+            self.assertEqual(telugu.which_browser(words), found, words)
+
+    def test_in_english(self):
+        for words, english in {"ఎడ్జ్ లో కాదు క్రోమ్ లో జీమెయిల్ ఓపెన్ చెయ్యి": "open gmail in chrome", "క్రోమ్ లో ఓపెన్ చెయ్యి": "open it in chrome", "ఎప్పుడూ క్రోమ్ లోనే ఓపెన్ చెయ్యి": "always open websites in chrome"}.items():
+            self.assertEqual(telugu.by_heart(words), english, words)
+        for words, english in {"Google Chrome lo Google Classroom open cheyyi": "open google classroom in chrome", "Chrome lo open chey Google Classroom, Edge lo kadu": "open google classroom in chrome", "Edge vaddu Chrome open cheyyi": "open chrome"}.items():
+            self.assertEqual(telugu.to_english(words), english, words)
+
+
+class WhichOneTests(unittest.TestCase):
+    """"థర్డ్ వీడియో ప్లే చెయి" was only "play", so the user had to say it twice."""
+
+    def test_the_third_video(self):
+        for words, english in {"థర్డ్ వీడియో ప్లే చెయి": "play the third video", "నాలుగో వీడియో ఓపెన్ చెయ్యి": "play the fourth video", "ఫస్ట్ సాంగ్ ప్లే చెయ్యి": "play the first song", "సెకండ్ లింక్ ఓపెన్ చెయ్యి": "open the second link", "వీడియో ప్లే చెయ్యి": "play"}.items():
+            self.assertEqual(telugu.by_heart(words), english, words)
+        self.assertEqual(telugu.to_english("third video play cheyyi"), "play the third video")
+        self.assertIsNone(telugu.by_heart("అక్కడ సైడ్లో ఉన్న వీడియోస్ నుంచి ఫోర్త్ వీడియో ప్లే చెయ"))  # More to understand than the rules can.
 
 
 if __name__ == "__main__":

@@ -25,7 +25,7 @@ class ClaudeTests(unittest.TestCase):
         board.__enter__.return_value = SimpleNamespace(words=lambda: self.copied)
         for patch in (mock.patch.object(winapi, "known_folder", lambda name: self.home / name), mock.patch.object(system, "APP_DIR", self.home / "app"),
                       mock.patch.object(claude, "PROJECTS_FILE", self.home / "projects.json"), mock.patch.object(claude.os, "startfile", self.opened.append),
-                      mock.patch.object(claude, "_Clipboard", return_value=board), mock.patch.object(claude, "_selected", lambda board: self.selected)):
+                      mock.patch.object(claude, "_Clipboard", return_value=board), mock.patch.object(claude, "_selected", lambda board: self.selected), mock.patch.object(claude, "_send", return_value=False)):
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -102,6 +102,29 @@ class ClaudeTests(unittest.TestCase):
             with self.subTest(said):
                 self.assertEqual(phrases.parse(phrases.clean(said)), expected)
         self.assertTrue(phrases.is_long("ask Claude to"))
+
+
+class SendingTests(unittest.TestCase):
+    """He sends it himself, but only from the new chat with the question in it. The user may be typing in another one."""
+
+    def send(self, boxes, more="", review=True):
+        from voicecontrol import controls
+        pressed, texts, board, last = [], iter(boxes), mock.MagicMock(), [""]
+        ctx = SimpleNamespace(review=lambda what: review, stopped=lambda: False)
+
+        def text():
+            last[0] = next(texts, last[0])
+            return last[0]
+        with mock.patch.object(controls, "focused_text", text), mock.patch.object(actions, "_press", lambda keys: pressed.append("+".join(keys))), mock.patch.object(claude, "_Clipboard", lambda: board), mock.patch.object(claude.time, "sleep"):
+            return claude._send(ctx, "Finish this assignment for me", more, seconds=0.05), pressed
+
+    def test_only_from_the_right_chat(self):
+        question = "Finish this assignment for me"
+        self.assertEqual(self.send(["", "loading", question]), (True, ["enter"]))
+        self.assertEqual(self.send([question, question, question + " 1. Explain PCA"], more="1. Explain PCA"), (True, ["ctrl+end", "ctrl+v", "enter"]))
+        self.assertEqual(self.send(["continue"] * 9999), (False, []))  # Another chat, where the user is typing.
+        self.assertEqual(self.send([question], review=False), (False, []))  # Esc or "stop".
+        self.assertEqual(self.send([question, "continue"]), (False, []))  # Another one came to the front at the last moment.
 
 
 if __name__ == "__main__":

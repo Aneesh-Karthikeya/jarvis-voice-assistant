@@ -33,7 +33,7 @@ PROGRAMS = {"ipconfig": ("", "/all"), "hostname": ("",), "whoami": ("",), "syste
 FACTS = {"win32_" + name for name in """operatingsystem computersystem processor physicalmemory logicaldisk diskdrive diskpartition volume videocontroller battery bios
 baseboard process service startupcommand networkadapter networkadapterconfiguration desktopmonitor sounddevice printer printjob pnpentity pnpsigneddriver timezone
 quickfixengineering systemenclosure pagefileusage usbcontroller usbhub keyboard pointingdevice share useraccount localtime memorydevice cachememory
-perfformatteddata_perfos_processor perfformatteddata_perfos_memory perfformatteddata_perfproc_process perfformatteddata_perfdisk_logicaldisk""".split()}
+perfformatteddata_perfos_processor perfformatteddata_perfos_memory perfformatteddata_perfproc_process perfformatteddata_perfdisk_logicaldisk perfformatteddata_tcpip_networkinterface""".split()}
 # Written out in full. Others could reach another PC, wait for ever or keep a result somewhere.
 OPTIONS = {name.lower() for name in """
 Name Id ProcessName DisplayName Property ExpandProperty ExcludeProperty First Last Skip Unique Index Descending Ascending CaseSensitive Path LiteralPath Recurse
@@ -102,10 +102,20 @@ def take_apart(command: str) -> list[list] | None:
     return None if found["errors"] or not found["parts"] else found["parts"]
 
 
+# Where the user's own folders are. Written exactly like this it only gives a path, so it counts as one.
+_FOLDERS = re.compile(r"\[(?:System\.)?Environment\]::GetFolderPath\(\s*(['\"])(?:MyPictures|Desktop|DesktopDirectory|MyDocuments|Personal|MyMusic|MyVideos|UserProfile)\1\s*\)", re.I)
+
+
+def reads_files(command: str) -> bool:
+    """Would it show what is written in files, not only what they are called?"""
+    return bool(re.search(r"\b(?:get-content|gc|cat|type|select-string|sls)\b", command, re.I))
+
+
 def only_looks(command: str) -> bool:
     """True only if every part of the command is known to change nothing."""
     if not 2 < len(command) < 1500 or "--%" in command or re.search(r"[^\x20-\x7e\r\n\t\u0c00-\u0c7f]", command):
         return False
+    command = _FOLDERS.sub("$home", command)
     parts = take_apart(command)
     if not parts:
         return False

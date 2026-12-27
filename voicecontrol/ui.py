@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import queue
+import webbrowser
 
 import customtkinter as ctk
 
-from . import face, startup
+from . import bigbrain, face, startup
+from .attention import EscapeTwice
 from .engine import Engine
 from .settings import VOICE_PROFILE, Settings
 from .winapi import Hotkey
@@ -32,6 +34,7 @@ class App(ctk.CTk):
             "paused": ("Microphone is off", GREY),
             "listening": (f'Listening. Say "stop listening" or press {shortcut} to end', ACCENT),
             "thinking": ("Working on it...", AMBER),
+            "busy": ("Working. You can already say the next thing", ACCENT),
             "speaking": ("Speaking...", ACCENT),
             "confirming": ("Waiting for your yes or no", RED),
             "learning": ("Learning your voice. Read aloud", ACCENT),
@@ -39,6 +42,8 @@ class App(ctk.CTk):
         self._build()
         self.badge = face.Badge(self, lambda: self.engine.mic.level if self.engine.mic else 0.0)
         self.hand_view = face.HandView(self)
+        self.pointer = face.Pointer(self)
+        self.board = face.Board(self, self.engine.drawing)
         self._start_tray()
         if background and self.tray:
             self.withdraw()
@@ -47,6 +52,8 @@ class App(ctk.CTk):
         self.hotkey = Hotkey(settings.hotkey, self.engine.toggle,
                              lambda text: self.events.put(("error", {"text": text})))
         self.hotkey.start()
+        self.escape = EscapeTwice(lambda: self.engine.active or self.board.drawing_by_hand, lambda: (self.events.put(("pen", {"on": False})), self.engine.active and self.engine.escape()))
+        self.escape.start()
         self.engine.start()
         self.after(50, self._poll)
 
@@ -129,7 +136,16 @@ class App(ctk.CTk):
         self.owner_switch = switch(2, "Only my voice", self.settings.only_my_voice and VOICE_PROFILE.exists(), self._toggle_owner)
         self.screen_switch = switch(3, "See screen", self.settings.see_screen, self._toggle_screen)
         self.hands_switch = ctk.CTkSwitch(switches, text="Finger control (uses the camera while it's on)", switch_width=32, command=self._toggle_hands)
-        self.hands_switch.grid(row=1, column=0, columnspan=4, sticky="w", pady=(10, 0))
+        self.hands_switch.grid(row=1, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        ctk.CTkButton(switches, text="Practice", width=70, height=26, fg_color=GREY, hover_color="#4B5563", command=self.engine.practice).grid(row=1, column=3, sticky="e", pady=(10, 0))
+        self.big_switch = ctk.CTkSwitch(switches, text="Big brain (hard requests go online)", switch_width=32, command=self._toggle_big)
+        self.big_switch.grid(row=2, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        ctk.CTkButton(switches, text="Choose", width=70, height=26, fg_color=GREY, hover_color="#4B5563", command=self._ask_brain).grid(row=2, column=3, sticky="e", pady=(10, 0))
+        if self.settings.big_brain and self._has_big():
+            self.big_switch.select()
+
+    def _has_big(self) -> bool:
+        return self.settings.use_claude or bigbrain.KEY_FILE.exists()
 
     def _brand(self) -> None:
         icon = face.write_icon()
@@ -168,6 +184,60 @@ class App(ctk.CTk):
     def _toggle_screen(self) -> None:
         self.settings.see_screen = bool(self.screen_switch.get())
         self.settings.save()
+
+    def _toggle_big(self) -> None:
+        if self.big_switch.get() and not self._has_big():
+            self.big_switch.deselect()  # Turned on once one works.
+            self._ask_brain()
+            return
+        self.settings.big_brain = bool(self.big_switch.get())
+        self.settings.save()
+
+    def _ask_brain(self) -> None:
+        """A small window for choosing the big brain: Claude with an API key, or a free key for Google's Gemini."""
+        if getattr(self, "key_box", None) is not None and self.key_box.winfo_exists():
+            self.key_box.lift()
+            return
+        box = self.key_box = ctk.CTkToplevel(self)
+        box.title("Big brain")
+        box.geometry("460x500")
+        box.transient(self)
+        box.grid_columnconfigure((0, 1), weight=1)
+
+        def words(row, text, bold=False, color=None):
+            made = ctk.CTkLabel(box, text=text, wraplength=420, justify="left", anchor="w", font=("Segoe UI Semibold", 15) if bold else None, **({"text_color": color} if color else {}))
+            made.grid(row=row, column=0, columnspan=2, sticky="ew", padx=18, pady=(14 if bold else 2, 2))
+            return made
+        words(0, "Claude, with your own API key (the cleverest)", bold=True)
+        words(1, "Create a key at platform.claude.com, save it in Windows as the environment variable ANTHROPIC_API_KEY and restart Jarvis. What Jarvis asks is billed to that key.")
+        ctk.CTkButton(box, text="Use Claude" if not self.settings.use_claude else "Stop using Claude", command=self._use_claude).grid(row=2, column=0, columnspan=2, sticky="ew", padx=18, pady=(4, 2))
+        words(3, "Google's Gemini (free)", bold=True)
+        words(4, "Click Get a key, sign in, click Create API key, copy it and paste it here. " + ("There is a key already." if bigbrain.KEY_FILE.exists() else "It helps out when Claude can't."))
+        entry = ctk.CTkEntry(box, show="\u2022", height=34, placeholder_text="Paste your key here")
+        entry.grid(row=5, column=0, columnspan=2, sticky="ew", padx=18, pady=(4, 2))
+
+        def save(_event=None):
+            if entry.get().strip():
+                self.key_note.configure(text="Trying it. A new key can need up to a minute...", text_color=GREY)
+                self.engine.use_key(entry.get().strip())
+        entry.bind("<Return>", save)
+        ctk.CTkButton(box, text="Get a key", fg_color=GREY, hover_color="#4B5563", command=lambda: webbrowser.open(bigbrain.KEY_PAGE)).grid(row=6, column=0, sticky="ew", padx=(18, 6), pady=6)
+        ctk.CTkButton(box, text="Save", command=save).grid(row=6, column=1, sticky="ew", padx=(6, 18), pady=6)
+        self.key_note = words(7, "", color=RED)
+        words(8, "For hard requests, your words and a picture of your screen go to the one you choose. Password managers are always black in it. Simple commands and the sound of your voice stay on this PC.", color=GREY)
+        box.after(120, lambda: box.winfo_exists() and box.lift())
+
+    def _use_claude(self) -> None:
+        on = not self.settings.use_claude
+        self.key_note.configure(text="One moment...", text_color=GREY)
+        self.engine.use_claude(on)
+
+    def _on_big(self, on: bool, text: str) -> None:
+        self._write(text, "muted" if on else "error")
+        self.big_switch.select() if on else self.big_switch.deselect()
+        box = getattr(self, "key_box", None)
+        if box is not None and box.winfo_exists():
+            box.destroy() if on else self.key_note.configure(text=text, text_color=RED)
 
     def _toggle_hands(self) -> None:
         self.engine.use_hands(bool(self.hands_switch.get()))
@@ -212,6 +282,7 @@ class App(ctk.CTk):
     def _quit(self) -> None:
         self.engine.shutdown()
         self.hotkey.stop()
+        self.escape.close()
         if self.tray:
             self.tray.stop()
         self.engine.join(timeout=5)
@@ -232,7 +303,10 @@ class App(ctk.CTk):
                 if event == "quit":
                     self._quit()
                     return
-                getattr(self, f"_on_{event}")(**data)
+                try:
+                    getattr(self, f"_on_{event}")(**data)
+                except Exception as error:  # One thing that can't be shown must not stop everything after it.
+                    self._write(f"Couldn't show something: {type(error).__name__}: {error}", "error")
         except queue.Empty:
             pass
         if self._show_signal and self._show_signal.received():
@@ -296,6 +370,15 @@ class App(ctk.CTk):
 
     def _on_hands(self, on: bool) -> None:
         self.hands_switch.select() if on else self.hands_switch.deselect()
+
+    def _on_drawing(self) -> None:
+        self.board.refresh()
+
+    def _on_pen(self, on: bool) -> None:
+        self.board.pen(on)
+
+    def _on_point(self, place, text: str) -> None:
+        self.pointer.show(place, text)
 
     def _on_info(self, text: str) -> None:
         self._write(text, "muted")

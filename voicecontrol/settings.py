@@ -45,7 +45,13 @@ class Settings:
     city: str = ""  # for the weather
     start_with_windows: bool = True
     show_face: bool = True  # the face at the top right while Jarvis is active
+    browser: str = ""  # where websites open: chrome, edge, firefox or brave. Empty = the one that is open, or else Windows' own choice
     see_screen: bool = True  # the AI may look at the screen when a request is about it
+    big_brain: bool = True  # may hard requests go to a large AI in the cloud? Only once there is a key for Claude or Gemini
+    use_claude: bool = False  # Claude, with the user's own API key. Turned on in the window
+    claude_model: str = ""  # sonnet, opus or haiku. Empty = the one that did best in the tests
+    claude_may_ask: bool = False  # may the user's own Claude ask Jarvis to do things?
+    only_app: str = ""  # the AI sees only this app, and everything else is black. Empty = the whole screen
     only_my_voice: bool = True  # used once a voice has been learned
     voice_match_threshold: float | None = None  # None = worked out while learning the voice
 

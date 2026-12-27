@@ -182,5 +182,17 @@ class LookupTests(unittest.TestCase):
             self.assertFalse(lookups.only_looks("Get-Date"))
 
 
+class FolderTests(unittest.TestCase):
+    def test_the_users_own_folders(self):
+        for command in ("Get-ChildItem -LiteralPath ([Environment]::GetFolderPath('MyPictures')) -File | Select-Object -First 60 Name, Length",
+                        "$d=[Environment]::GetFolderPath('Desktop'); \"Desktop: $d\"; Get-ChildItem -LiteralPath $d | ForEach-Object { \"$($_.Mode) | $($_.Name)\" }"):
+            self.assertTrue(lookups.only_looks(command), command)
+        for command in ("[Environment]::Exit(1); Get-Date", "Get-ChildItem ([Environment]::GetFolderPath('Desktop')) | Remove-Item", "Get-ChildItem ([Environment]::GetFolderPath((Remove-Item x)))",
+                        "Get-ChildItem ([Environment]::SetEnvironmentVariable('a','b','User'))"):
+            self.assertFalse(lookups.only_looks(command), command)
+        self.assertTrue(lookups.reads_files("Get-ChildItem x | Get-Content"))
+        self.assertFalse(lookups.reads_files("Get-ChildItem x"))
+
+
 if __name__ == "__main__":
     unittest.main()

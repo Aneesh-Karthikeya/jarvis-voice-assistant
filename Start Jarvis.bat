@@ -1,7 +1,7 @@
 @echo off
 cd /d "%~dp0"
 if not exist ".venv\Scripts\pythonw.exe" (
-    echo The Python environment for Jarvis is missing. See README.md.
+    echo The Python environment for Jarvis is missing. Double-click "Install Jarvis", or see README.md.
     pause
     exit /b 1
 )

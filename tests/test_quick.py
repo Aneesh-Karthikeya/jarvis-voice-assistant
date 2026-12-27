@@ -9,6 +9,13 @@ from voicecontrol import actions, claude, everyday, extras, hands, quick, system
 
 
 class PlanTests(unittest.TestCase):
+    def test_what_was_asked_to_a_person_is_not_searched(self):
+        search = [("web_search", {"query": "x"})]
+        for request, told in (("What did the professor say about the exam?", True), ("what did you read about yajamak (translated from Telugu: ఏం చదివావు)", True), ("search what did the professor say", False),
+                              ("who is the prime minister of Japan", False), ("how do I solve a quadratic equation", False)):
+            self.assertEqual(quick.asks_a_person(request, search), told, request)
+        self.assertFalse(quick.asks_a_person("did you mute it", [("set_mute", {"muted": True})]))
+
     def test_every_command_becomes_a_valid_action(self):
         for line in ["open Chrome", "close Notepad", "close", "switch Word", "minimize", "maximize Chrome", "desktop", "site x.com",
                      "google cats and dogs", "youtube lofi", "maps Delhi", "volume 40", "volume +10", "volume -10", "mute", "unmute",
@@ -117,6 +124,20 @@ class OverheardTests(unittest.TestCase):
             self.assertTrue(quick.only_said(text, search), text)
         for text in ("where can I eat biryani", "play something relaxing", "who won the match yesterday", "cheap flights to Delhi", "look up the bus times"):
             self.assertFalse(quick.only_said(text, search), text)
+
+    def test_sound_and_light_only_change_for_words_about_them(self):
+        louder, dark = [("set_volume", {"change": 10})], [("dark_mode", {"on": True})]
+        for text in ("Fast me the charger when you are done", "Pass me the charger when you are done", "She closed the door and left"):
+            self.assertTrue(quick.only_said(text, louder), text)
+        for text in ("It's way too loud", "I can't hear anything", "a bit more", "crank it", "make it 40", "Volume 15"):
+            self.assertFalse(quick.only_said(text, louder), text)
+        self.assertFalse(quick.only_said("My eyes hurt", dark))
+
+    def test_knows_a_claim(self):
+        for said in ("I've made all PDF files in your Downloads folder read-only.", "The files have been moved", "Done", "Your PDFs are now read-only"):
+            self.assertTrue(quick.claims_done(said), said)
+        for said in ("I found 3 files", "I've found 3 files", "I left it alone", "Your processor is an Intel Core Ultra 7", "I couldn't do that"):
+            self.assertFalse(quick.claims_done(said), said)
 
     def test_never_only_promises(self):
         for answer in ("I'll let you know when it's nine tonight.", "Okay, I'll remind you.", "Sure! I've set an alarm for 7.", "I have turned it off."):

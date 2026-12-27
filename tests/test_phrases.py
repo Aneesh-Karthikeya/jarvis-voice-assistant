@@ -39,7 +39,7 @@ CASES = {
     "YouTube": ("open_website", {"url": "youtube.com"}),
     "and open YouTube": ("open_website", {"url": "youtube.com"}),
     "open YouTube in Microsoft Edge": ("open_website", {"url": "youtube.com", "browser": "edge"}),
-    "open YouTube and play Shape of You": ("web_search", {"query": "Shape of You", "site": "youtube"}),
+    "open YouTube and play Shape of You": ("web_search", {"query": "Shape of You", "site": "youtube", "play": True}),
     "open YouTube and play the first video": None,
     "open Microsoft": None,
     "close Microsoft": None,
@@ -64,7 +64,10 @@ CASES = {
     "pause the music": ("media", {"action": "play_pause"}),
     "next song": ("media", {"action": "next"}),
     "search for cats and dogs": ("web_search", {"query": "cats and dogs"}),
-    "play lofi beats on YouTube": ("web_search", {"query": "lofi beats", "site": "youtube"}),
+    "play lofi beats on YouTube": ("web_search", {"query": "lofi beats", "site": "youtube", "play": True}),
+    "play Srivalli": ("web_search", {"query": "Srivalli", "site": "youtube", "play": True}), "play the song Naatu Naatu": ("web_search", {"query": "Naatu Naatu", "site": "youtube", "play": True}),
+    "play శ్రీవల్లి": ("web_search", {"query": "శ్రీవల్లి", "site": "youtube", "play": True}), "play me some lofi": ("web_search", {"query": "lofi", "site": "youtube", "play": True}),
+    "play the video again": None, "play Arijit Singh songs in YouTube": ("web_search", {"query": "Arijit Singh songs", "site": "youtube", "play": True}), "play Srivalli again": ("web_search", {"query": "Srivalli", "site": "youtube", "play": True}), "play cricket": None, "play with my friend": None, "play lofi beats on spotify": None, "play some music": None, "play video 3": None, "play the third video": ("open_item", {"position": 3, "kind": "video"}), "play it": ("media", {"action": "play_pause"}),
     "search youtube for python tutorials": ("web_search", {"query": "python tutorials", "site": "youtube"}),
     "type Hello, how are you and your family": ("type_text", {"content": "Hello, how are you and your family"}),
     "type I have two cats": ("type_text", {"content": "I have two cats"}),
@@ -168,7 +171,7 @@ class PhraseTests(unittest.TestCase):
             "open Microsoft Edge and open YouTube": [("open_website", {"url": "youtube.com", "browser": "edge"})],
             "open Chrome, then search for cats and dogs": [("web_search", {"query": "cats and dogs", "browser": "chrome"})],
             "open YouTube and search for cats": [("web_search", {"query": "cats", "site": "youtube"})],
-            "open Edge and open YouTube and play Shape of You": [("web_search", {"query": "Shape of You", "site": "youtube", "browser": "edge"})],
+            "open Edge and open YouTube and play Shape of You": [("web_search", {"query": "Shape of You", "site": "youtube", "play": True, "browser": "edge"})],
             "open Spotify and YouTube": [("open_app", {"name": "Spotify"}), youtube],
             "close Edge and Chrome": [("close_app", {"name": "Edge"}), ("close_app", {"name": "Chrome"})],
             "close Chrome, open YouTube and set the volume to 40": [("close_app", {"name": "Chrome"}), youtube, ("set_volume", {"level": 40})],
@@ -248,6 +251,48 @@ class PhraseTests(unittest.TestCase):
                                "I know": None, "yesterday": None}.items():
             with self.subTest(text):
                 self.assertEqual(phrases.yes_or_no(text), expected)
+
+
+class BrowserTests(unittest.TestCase):
+    """Which browser is meant, wherever in the sentence it is named. He once opened Classroom in Edge after "in Chrome, not in Edge"."""
+
+    def test_in_that_browser(self):
+        classroom = [("open_website", {"url": "classroom.google.com", "browser": "chrome"})]
+        for text in ("open Google Classroom in Chrome", "open Google Classroom in Google Chrome itself", "open Google Classroom in Chrome, not in Edge", "not in Edge, open Classroom in Chrome", "go to Classroom on Chrome only",
+                     "use Chrome to open Classroom", "open Classroom in Chrome instead of Edge", "open my classroom in chrome browser", "open Chrome and go to Google Classroom"):
+            self.assertEqual(phrases.parse_steps(phrases.clean(text)), classroom, text)
+        self.assertEqual(phrases.parse_steps("open YouTube in Chrome and open Gmail in Edge"), [("open_website", {"url": "youtube.com", "browser": "chrome"}), ("open_website", {"url": "mail.google.com", "browser": "edge"})])
+        self.assertEqual(phrases.parse_steps("open WhatsApp in Chrome"), [("open_website", {"url": "web.whatsapp.com", "browser": "chrome"})])
+        self.assertEqual(phrases.parse_steps("open YouTube in the browser"), [("open_website", {"url": "youtube.com"})])
+        self.assertEqual(phrases.parse_steps("open a new tab in Chrome")[0], ("window_action", {"action": "switch_to", "name": "Chrome"}))
+
+    def test_the_browser_itself(self):
+        for text in ("open Chrome", "don't open Edge, open Chrome", "open Chrome instead of Edge", "open Chrome, not Edge"):
+            self.assertEqual(phrases.parse_steps(phrases.clean(text)), [("open_app", {"name": "Chrome"})], text)
+            self.assertIsNone(phrases.other_browser("open Chrome"))
+        self.assertEqual(phrases.parse_steps("close everything but Chrome"), [("close_windows", {"keep": "Chrome"})])
+
+    def test_only_the_browser_was_wrong(self):
+        for text in ("I said Chrome, not Edge", "in Chrome", "open it in Chrome", "no, in Chrome", "Chrome, not Edge", "I meant in Google Chrome"):
+            self.assertEqual(phrases.other_browser(text), "chrome", text)
+        for text in ("open Chrome", "Chrome", "close Chrome", "I like Chrome", "open YouTube in Chrome", "how do I do that in Chrome"):
+            self.assertIsNone(phrases.other_browser(text), text)
+
+    def test_always(self):
+        for text in ("always open websites in Chrome", "use Chrome from now on", "make Chrome my default browser", "from now on, open everything in Chrome", "always use Chrome"):
+            self.assertEqual(phrases.parse_steps(phrases.clean(text)), [("set_browser", {"browser": "chrome"})], text)
+
+    def test_questions_about_a_browser_stay_whole(self):
+        for text in ("how do I clear the history in Chrome", "type hello in Chrome", "search how to add extensions in Chrome"):
+            self.assertEqual(phrases.which_browser(text), (None, text))
+
+
+class NameFirstTests(unittest.TestCase):
+    def test_the_name_before_the_verb(self):
+        for text, step in {"Microsoft Edge & Close": ("close_app", {"name": "Microsoft Edge"}), "Chrome and close": ("close_app", {"name": "Chrome"}), "YouTube close": ("close_app", {"name": "YouTube"}), "WhatsApp open": ("open_app", {"name": "WhatsApp"}),
+                           "Google Classroom open": ("open_website", {"url": "classroom.google.com"})}.items():
+            self.assertEqual(phrases.parse_steps(phrases.clean(text)), [step], text)
+        self.assertIsNone(phrases.parse_steps("the shop is close"))
 
 
 if __name__ == "__main__":

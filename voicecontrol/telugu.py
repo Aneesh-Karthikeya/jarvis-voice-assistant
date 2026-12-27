@@ -6,6 +6,7 @@ phrases.py knows, and Jarvis's answers become Telugu. Everything is exact rules,
 from __future__ import annotations
 
 import difflib
+import os
 import re
 
 from . import dictionary
@@ -29,7 +30,7 @@ _SOUND = r"(?:volume|sound|sh?abda?u?m|sh?abdhamu?|chabdom)"
 _LIGHT = r"(?:brightness|veluthuru|veluturu|velu?tur[ui]|velthuru|kanthi|light)"
 _SONG = r"(?:song|songs|paata|pata|paatalu|patalu|music|video)"
 _THIS = r"(?:ee|e|ii|i|aa|a|idi|this|adi)"
-_WORD = {"telego": "telugu", "telegu": "telugu", "sans": "songs", "sanse": "songs", "paatalu": "songs", "patalu": "songs", "paata": "song", "pata": "song", "loo": "lo", "low": "lo"}
+_WORD = {"telego": "telugu", "telegu": "telugu", "sans": "songs", "sanse": "songs", "paatalu": "songs", "patalu": "songs", "paata": "song", "pata": "song", "loo": "lo", "low": "lo", "aap": "app", "ap": "app", "yaap": "app", "yap": "app", "aapp": "app"}
 
 
 def _number(word: str) -> str | None:
@@ -45,6 +46,13 @@ def _name(words: str) -> str:
 
 _LEVEL = r"(\w+)(?: (?:percent|shatam|shaatam|ki|ku))*"
 _RULES = [
+    # About what he did last, and what is drawn on the screen.
+    (rf"(?:malli|mal+i|malla|inkosari|inko sari)(?: (?:ade ?)?{_DO})?", lambda m: "again"),
+    (r"(?:inko ?koncham|inka koncham|koncham inka|inka)(?: ekkuva)?", lambda m: "a bit more"),
+    (r"(?:inka )?koncham takkuva|ekkuva(?: ayindi| aipoyindi| ayipoyindi)", lambda m: "a bit less"),
+    (rf"drawings?(?: ni| nu| anni)? (?:teeseyyi|{_CLOSE}|clear {_DO})(?: {_DO})?", lambda m: "clear the drawing"),
+    (rf"anni(?: ni)? {_CLOSE}(?: {_DO})?", lambda m: "close all windows"),
+    (rf"anni (window|app|tab)s?(?: ni| nu)? {_CLOSE}(?: {_DO})?", lambda m: f"close all {m[1]}s" if m[1] != "app" else "close all windows"),
     # Sound and light.
     (rf"{_SOUND}(?: ni| nu)?(?: koncham| inka| konchem)* {_MORE}(?: {_DO})?|(?:koncham |inka )?{_SOUND}(?: koncham)? {_MORE}(?: {_DO})?", lambda m: "volume up"),
     (rf"{_SOUND}(?: ni| nu)?(?: koncham| inka| konchem)* {_LESS}(?: {_DO})?", lambda m: "volume down"),
@@ -158,8 +166,87 @@ CHOICES += [(f"volume {word} cheyyi", f"volume {number}") for word, number in ((
 CHOICES += [(f"{word} nimishalaku timer pettu", f"set a timer for {number} minutes") for word, number in (("rendu", 2), ("aidu", 5), ("padi", 10), ("padihenu", 15), ("iravai", 20))]
 
 
+# --- Which browser ------------------------------------------------------------
+
+# As his two ears write them: in Telugu letters with all kinds of endings, and in Latin ones.
+_BROWSERS = {"chrome": r"(?:(?:గూగుల్|google) ?)?(?:క్రో[మ్ుంాి\u200c]+|\b(?:chrome|krome?|crome)\b)", "edge": r"(?:(?:మైక్రో ?సాఫ్ట్|microsoft) ?)?(?:ఎ(?:డ్జ|డ్డ్జ|జ్జ|డ్‌జ|డ్ జ)[్ిుె\u200c]*|\b(?:edge|edji|ejj)\b)",
+             "firefox": r"(?:ఫైర్[ \u200c]?ఫా?క్స్|\bfirefox\b)", "brave": r"(?:బ్రేవ్|\bbrave\b)"}
+_ANY = "|".join(f"(?P<{name}>{way})" for name, way in _BROWSERS.items())
+_INSIDE = r"(?: ?(?:ల?్?లో(?:నే|నె|ని)?|\b(?:lo+|low|lon[ei]+|loni)\b))"
+_ENDS = r"(?=[\s,.!?]|$)"
+_NOT = re.compile(rf"(?:{_ANY})(?: ?(?:బ్రౌజర్|browser))?{_INSIDE}?,? *(?:(?:అయితే|మాత్రం) )?(?:కాదు|వద్దు|వద్ద|కాకుండా|బదులుగా|బదులు|k[ae]+a?du|kadhu|v[ao]+d+h?u|oddu|kaa?kunda|badulu(?:ga)?){_ENDS},?", re.I)
+_WITHIN = re.compile(rf"(?:{_ANY})(?: ?(?:బ్రౌజర్|browser))?{_INSIDE}(?: (?:మాత్రమే|matrame))?{_ENDS},?", re.I)
+_ALWAYS = re.compile(r"(?:ఎప్పుడూ|ఎప్పుడు|ఎల్లప్పుడూ|ఇప్పటి నుంచి|ఇప్పటినుంచి|ఇక నుంచి|ఇకనుంచి|\b(?:eppudu|eppudoo|ellappudu|ippati nunchi|ika nunchi)\b),? *", re.I)
+_ONLY_OPEN = re.compile(r"(?:(?:దాన్ని|దానిని|దీన్ని|ఇది|అది|మళ్ళీ|మళ్లీ|వెబ్‌?సైట్స్?|అన్నీ|dani?ni|dinni|idi|adi|malli|websites?|anni|open|ఓపెన్|తెరువు|teruvu|పెట్టు|pettu|(?:చె|చే)\S*|ch[ae]\S*|cey\S*)[\s,.]*)*", re.I)
+_VERB_FIRST = re.compile(r"((?:ఓపెన్|ప్లే|సెర్చ్|open|play|search) ?(?:(?:చె|చే)\S*|ch[aeiy]+\S*|cey\S*)|తెరువు|teruvu)[\s,]+(.+)", re.I)
+
+
+def which_browser(words: str) -> tuple[str | None, str]:
+    """(browser, the words without it). "గూగుల్ క్రోమ్లో ఓపెన్ చే గూగుల్ క్లాస రూమ్ మైక్రోసాఫ్ట్ ఎడ్జ్లో కాదు", open in Chrome, Classroom, not in Edge, came back from
+    the translator as "Google Classroom that opens in Google Chrome is not in Microsoft Edge"."""
+    left = _NOT.sub(" ", words)
+    found = list(_WITHIN.finditer(left))
+    browser = next((name for name in _BROWSERS if found[0][name]), None) if len(found) == 1 else None
+    if browser:
+        left = _WITHIN.sub(" ", left)
+    left = re.sub(r"\s+", " ", left).strip(" ,.")
+    if browser is None and left == re.sub(r"\s+", " ", words).strip(" ,."):
+        return None, words
+    turned = _VERB_FIRST.fullmatch(left)
+    return browser, f"{turned[2]} {turned[1]}" if turned else left
+
+
+def in_that_browser(words: str, meaning) -> str | None:
+    """The English for a sentence with a browser in it. meaning(words) gives that of the rest. None if there is no browser to find."""
+    browser, rest = which_browser(words)
+    if rest == words:
+        return None
+    always = _ALWAYS.search(rest)
+    plain = _ALWAYS.sub("", rest).strip()
+    if browser and _ONLY_OPEN.fullmatch(plain):
+        return f"always open websites in {browser}" if always else f"open it in {browser}"
+    english = meaning(rest)
+    if not english:
+        return None
+    english = english.strip().rstrip(".!")
+    return f"{english} in {browser}" if browser and not re.search(rf"\b{browser}\b", english, re.I) else english
+
+
+# --- The third one ------------------------------------------------------------
+
+_ORDER = {"first": "ఫస్ట్|ఫస్టు|మొదటి|మొదట|ఒకటో|ఒకటవ|first|modati|okato", "second": "సెకండ్|సెకండు|రెండో|రెండవ|second|rendo|rendava", "third": "థర్డ్|థర్డు|తర్డ్|థర్డు|మూడో|మూడవ|third|mudo|moodo|moodava", "fourth": "ఫోర్త్|ఫోర్తు|నాలుగో|నాలుగవ|fourth|nalugo|nalugava",
+          "fifth": "ఫిఫ్త్|ఫిఫ్తు|ఐదో|ఐదవ|fifth|aido|aidava", "sixth": "సిక్స్త్|ఆరో|ఆరవ|sixth|aaro", "seventh": "సెవెన్త్|ఏడో|ఏడవ|seventh|edo|yedo", "eighth": "ఎయిత్|ఎనిమిదో|eighth|enimido", "ninth": "నైన్త్|తొమ్మిదో|ninth|tommido", "tenth": "టెన్త్|పదో|పదవ|tenth|pado",
+          "last": "లాస్ట్|లాస్టు|చివరి|ఆఖరి|last|chivari|aakhari"}
+_WHICH_ONE = re.compile("|".join(f"(?P<{name}>(?<![\\w\u0c00-\u0c7f])(?:{ways})(?![\\w\u0c00-\u0c7f]))" for name, ways in _ORDER.items()), re.I)
+_THINGS = {"video": r"వీడియోని|వీడియోను|వీడియో|videoni|video", "song": r"సాంగ్ని|సాంగ్|పాటను|పాటని|పాట|songni|song|paata|pata", "link": r"లింక్ని|లింక్|link", "result": r"రిజల్ట్|result"}
+
+
+def which_one(words: str) -> bool:
+    """Is there a "first", "third" or "last" in it?"""
+    return bool(_WHICH_ONE.search(words))
+
+
+def in_order(words: str) -> str | None:
+    """"థర్డ్ వీడియో ప్లే చెయి" is "play the third video", and was once only "play". "" if a "third" is in it, but more has to be understood. None if there is none."""
+    found = _WHICH_ONE.search(words)
+    if not found:
+        return None
+    left = re.sub(r"[\s.,!?]+", " ", words[:found.start()] + " " + words[found.end():]).strip()
+    for thing, ways in _THINGS.items():
+        if re.fullmatch(rf"(?:{ways})(?: (?:ని|ను|ni|nu))? (?:(?:ప్లే|ఓపెన్|క్లిక్|play|open|click) (?:చె|చే|che|chey|chai|cey)\S*|పెట్టు|పెట్టండి|తెరువు|pettu|teruvu)", left, re.I):
+            return f"play the {found.lastgroup} {thing}" if thing in ("video", "song") else f"open the {found.lastgroup} {thing}"
+    return ""
+
+
 def to_english(text: str) -> str | None:
     """'volume koncham penchu' -> 'volume up'. None if it isn't a Telugu command that is known for sure."""
+    if (which := in_order(text)) is not None and re.search("|".join(_THINGS.values()), text, re.I):
+        return which or None
+    found = in_that_browser(text, _rules_only)
+    return found if found and re.match(r"(?:open|close|play|search|always|go)\b", found) else _rules_only(text)
+
+
+def _rules_only(text: str) -> str | None:
     words = re.sub(r"[^\w\s,.;'-]", " ", text.lower())
     words = re.sub(r"\b(?:please|dayachesi|anna|bro|boss|ra|roi|kada|andi)\b", " ", words)
     words = re.sub(r"\b(\w+n?ch)andi\b", r"\1u", words)  # The polite form, "penchandi".
@@ -175,6 +262,12 @@ def to_english(text: str) -> str | None:
 
 def by_heart(text: str) -> str | None:
     """The same for words in Telugu letters. None if a single word of it isn't in the dictionary, or together they aren't a known command."""
+    if (which := in_order(text)) is not None and re.search("|".join(_THINGS.values()), text, re.I):
+        return which or None
+    return in_that_browser(text, _heart_only) or _heart_only(text)
+
+
+def _heart_only(text: str) -> str | None:
     words = dictionary.look_up(text)
     if not words:
         return None
@@ -268,3 +361,78 @@ def answer(english: str) -> str | None:
 def is_telugu(text: str) -> bool:
     """Is it written in Telugu letters?"""
     return bool(re.search(r"[\u0c00-\u0c7f]", text))
+
+
+# --- By sound, from Telugu letters ----------------------------------------------
+
+_CONSONANTS = dict(zip("కఖగఘఙచఛజఝఞటఠడఢణతథదధనపఫబభమయరఱలళవశషసహ", "k k g g n ch ch j j n t t d d n t t d d n p p b b m y r r l l v s s s h".split()))
+_VOWELS = dict(zip("అఆఇఈఉఊఎఏఐఒఓఔ", "a a i i u u e e ai o o au".split()))
+_SIGNS = dict(zip("ాిీుూెేైొోౌృ", "a i i u u e e ai o o au ru".split()))
+
+
+_UNIT_2 = re.compile(r"(?<![\u0c00-\u0c7f])యూని(?:ట్?)? ?(?:ట్)?టు\u0c42?(?![\u0c00-\u0c7f])")
+_OPEN_JOINED = re.compile(r"(?<=[\u0c15-\u0c39])\u0c4b ?ప(?:ెన్|ెం|ం|న్)(?= (?:చె|చే|చై))")
+_JOINED = re.compile(r"(?<![\u0c00-\u0c7f])(?!(?:జీ|జి|ఈ|ఇ|హాట్)మెయి)([\u0c00-\u0c7f]{2,}?)(మెయిల్|సాంగ్|వీడియో|నోట్స్)(?![\u0c00-\u0c7f])")
+
+
+def apart(words: str) -> str:
+    """A name and what it is, written as one word: మాయామెయిల్ is "Maya mail", and became "Gmail"."""
+    words = _OPEN_JOINED.sub("\u0c4d ఓపెన్", words)  # వాలరెంటోపెన్ చెయ్యి.
+    return _UNIT_2.sub("యూనిట్ టూ", _JOINED.sub(r"\1 \2", words))
+
+
+def in_latin(words: str) -> str:
+    """How Telugu letters sound, in Latin ones: క్రోమ్ becomes krom."""
+    said = []
+    for number, letter in enumerate(words):
+        after = words[number + 1] if number + 1 < len(words) else ""
+        if letter in _CONSONANTS:
+            said.append(_CONSONANTS[letter] + ("" if after in _SIGNS or after == "\u0c4d" else "a"))
+        elif letter == "\u0c02":  # ం
+            said.append("n")
+        else:
+            said.append(_VOWELS.get(letter) or _SIGNS.get(letter) or (letter if letter.isascii() else ""))
+    return "".join(said)
+
+
+_APPS = {"youtube": "యూట్యూబ్", "chrome": "క్రోమ్", "edge": "ఎడ్జ్", "word": "వర్డ్", "excel": "ఎక్సెల్", "spotify": "స్పాటిఫై", "whatsapp": "వాట్సాప్", "instagram": "ఇన్‌స్టాగ్రామ్", "gmail": "జీమెయిల్", "notepad": "నోట్‌ప్యాడ్",
+         "powerpoint": "పవర్‌పాయింట్", "calculator": "క్యాలిక్యులేటర్", "settings": "సెట్టింగ్స్", "google": "గూగుల్", "camera": "కెమెరా", "netflix": "నెట్‌ఫ్లిక్స్", "telegram": "టెలిగ్రామ్"}
+_SPOKEN = {"volume up": "వాల్యూమ్ పెంచు", "volume down": "వాల్యూమ్ తగ్గించు", "brightness up": "బ్రైట్‌నెస్ పెంచు", "brightness down": "బ్రైట్‌నెస్ తగ్గించు", "turn on wifi": "వైఫై ఆన్ చెయ్యి", "turn off wifi": "వైఫై ఆఫ్ చెయ్యి",
+           "turn on bluetooth": "బ్లూటూత్ ఆన్ చెయ్యి", "turn off bluetooth": "బ్లూటూత్ ఆఫ్ చెయ్యి", "pause": "సాంగ్ పాజ్ చెయ్యి", "next song": "నెక్స్ట్ సాంగ్ ప్లే చెయ్యి", "take a screenshot": "స్క్రీన్‌షాట్ తీసుకో",
+           "lock the computer": "కంప్యూటర్ లాక్ చెయ్యి", "turn on dark mode": "డార్క్ మోడ్ ఆన్ చెయ్యి", "turn off dark mode": "డార్క్ మోడ్ ఆఫ్ చెయ్యి", "close this window": "ఈ విండో క్లోజ్ చెయ్యి", "mute": "మ్యూట్ చెయ్యి", "unmute": "అన్‌మ్యూట్ చెయ్యి"}
+_NEARLY: list[tuple[str, str]] = []
+
+
+def _light(words: str) -> str:
+    """Only what hardly matters is taken away: spaces, doubles, and how long a vowel is."""
+    said = re.sub(r"[^a-z]", "", in_latin(words)).replace("ai", "e").replace("j", "s").replace("ch", "c")
+    return re.sub(r"(.)\1+", r"\1", said)
+
+
+def nearly(words: str) -> str | None:
+    """The command that a few badly written Telugu words sound like: క్రోము కు లోదు చెయి is "close chrome". Name and verb count together, it
+    has to be close, and no other command nearly as close, so that ordinary talk isn't taken for one."""
+    if not _NEARLY:
+        for name, spoken in _APPS.items():
+            for verb, ways in (("open", ("ఓపెన్ చెయ్యి", "తెరువు")), ("close", ("క్లోజ్ చెయ్యి",))):
+                _NEARLY.extend((_light(f"{spoken} {way}"), f"{verb} {name}") for way in ways)
+        _NEARLY.extend((_light(spoken), english) for english, spoken in _SPOKEN.items())
+    heard = _light(words)
+    if not 7 <= len(heard) <= 26:
+        return None
+    best = {}
+    for way, english in _NEARLY:
+        if abs(len(way) - len(heard)) <= 5:
+            best[english] = max(best.get(english, (0.0, "")), (difflib.SequenceMatcher(None, heard, way, autojunk=False).ratio(), way))
+    ranked = sorted(((english, *found) for english, found in best.items()), key=lambda item: -item[1])[:2]
+    if not ranked:
+        return None
+    (english, alike, way), ahead = ranked[0], ranked[0][1] - (ranked[1][1] if len(ranked) > 1 else 0)
+    same = len(os.path.commonprefix([heard[::-1], way[::-1]]))
+    if same >= 7 and re.match(r"(?:open|close|next|previous)\b", english):  # The verb was heard well, so what is before it has to fit by itself: "open attendance" isn't "open Edge".
+        ours, theirs = heard[:-same], way[:-same]
+        if (ours or theirs) and difflib.SequenceMatcher(None, ours, theirs, autojunk=False).ratio() < 0.72:
+            return None
+    if not (alike >= 0.8 and ahead >= 0.06 or alike >= 0.755 and ahead >= 0.1 and english in _SPOKEN and len(heard) >= 10):
+        return None
+    return ranked[0][0]

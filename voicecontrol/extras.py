@@ -280,6 +280,67 @@ def selected_text(ctx, how, language="English"):
     return "Done"
 
 
+# --- Standing wishes -----------------------------------------------------------
+
+WISHES_FILE = APP_DIR / "wishes.json"
+MOST_WISHES = 20
+
+
+def wishes(window_title: str = "", process: str = "") -> list[str]:
+    """What the user always wants, and what they want in the app that is in front. Notes for other apps never come up."""
+    known, here = _read(WISHES_FILE, {}), f"{window_title} {process}".lower()
+    return [*known.get("always", []), *(wish for app, those in known.get("apps", {}).items() if app and re.search(rf"\b{re.escape(app)}\b", here) for wish in those)]
+
+
+@tool("Keep a standing wish of the user, such as 'always answer in one sentence', or a note for one app, such as 'sign emails with Sam' in Gmail.",
+      {"wish": text("What they always want, in their own words"), "app": text("Only for a note about one app: its name")}, optional=["app"])
+def standing_wish(ctx, wish, app=""):
+    known = _read(WISHES_FILE, {})
+    app = re.sub(r"^(?:the|my)\s+|\s+app$", "", (app or "").strip().lower())
+    wish = wish.strip(" .\"'")[:200]
+    if not wish:
+        raise ActionError("What should I always do?")
+    those = known.setdefault("apps", {}).setdefault(app, []) if app else known.setdefault("always", [])
+    those[:] = [*(old for old in those if similarity(old, wish) < 0.85), wish][-MOST_WISHES:]
+    _write(WISHES_FILE, known)
+    return f"From now on, in {app.title()}: {wish}" if app else f"From now on: {wish}"
+
+
+@tool("Say which standing wishes and notes for apps are kept, or drop them.", {"action": choice("What to do", "list", "drop"), "about": text("Which one to drop, or 'all'")}, optional=["about"])
+def change_wishes(ctx, action, about="all"):
+    known = _read(WISHES_FILE, {})
+    every = [*known.get("always", []), *(f"in {app.title()}: {wish}" for app, those in known.get("apps", {}).items() for wish in those)]
+    if not every:
+        return "You haven't given me any standing wishes"
+    if action == "list":
+        return "You always want: " + "; ".join(every)
+    if about.lower().strip(" .") in ("all", "everything", "all of them", "them all"):
+        _write(WISHES_FILE, {})
+        return "I've dropped all of them"
+    words = {word[:5] for word in re.findall(r"\w+", about.lower()) if len(word) > 2} - {"the", "about", "wish", "that"}
+
+    def stays(wish, app=""):
+        return not (words and words <= {word[:5] for word in re.findall(r"\w+", f"{app} {wish}".lower())})
+    left = {"always": [wish for wish in known.get("always", []) if stays(wish)], "apps": {app: kept for app, those in known.get("apps", {}).items() if (kept := [wish for wish in those if stays(wish, app)])}}
+    if left == {"always": known.get("always", []), "apps": known.get("apps", {})}:
+        raise ActionError(f"I don't have a wish about {about}")
+    _write(WISHES_FILE, left)
+    return "Dropped it"
+
+
+@tool("Let the AI see only one app, with everything else black, or the whole screen again.", {"app": text("The app's name, or 'everything'")})
+def look_only_at(ctx, app):
+    from . import screen
+    from .actions import find_window
+    if app.lower().strip() in ("everything", "all", "the whole screen", "whole screen", "all apps"):
+        chosen = ""
+    else:
+        chosen = find_window(app).process
+    ctx.settings.only_app = screen.only_app = chosen
+    ctx.settings.save()
+    return f"I only see {app} now. Say look at everything when I may see the rest" if chosen else "I can see the whole screen again"
+
+
 # --- Weather -----------------------------------------------------------------
 
 SKY = {0: "clear", 1: "mostly clear", 2: "partly cloudy", 3: "cloudy", 45: "foggy", 48: "foggy", 51: "light drizzle", 53: "drizzle",

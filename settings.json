@@ -16,7 +16,13 @@
   "city": "",
   "start_with_windows": true,
   "show_face": true,
+  "browser": "",
   "see_screen": true,
+  "big_brain": true,
+  "use_claude": false,
+  "claude_model": "",
+  "claude_may_ask": false,
+  "only_app": "",
   "only_my_voice": true,
   "voice_match_threshold": null
 }

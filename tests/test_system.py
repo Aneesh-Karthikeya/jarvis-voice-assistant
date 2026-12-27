@@ -1,4 +1,5 @@
 """Files, apps, administrator commands, who gets asked, and longer jobs. Nothing real is installed, closed or deleted."""
+import json
 import sys
 import tempfile
 import unittest
@@ -7,7 +8,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from voicecontrol import actions, brain, extras, phrases, quick, system, winapi
+from voicecontrol import actions, brain, extras, phrases, quick, screen, system, winapi
 
 
 class User:
@@ -107,6 +108,11 @@ class AskingTests(unittest.TestCase):
         self.assertTrue(user.read_outside_text)  # What it prints may be written by others, such as names of windows.
         self.assertEqual(self.run_with("run_powershell", look, user), (False, False))
 
+    def test_the_hidden_powershell_can_be_stopped_and_used_again_at_once(self):
+        for _ in range(3):
+            self.assertEqual(actions._helper.run("1 + 1"), "2")
+            actions._helper.stop()
+
     def test_routines_of_the_owner_run_without_asking(self):
         user = User("good night", approve=False, trusted=True)
         user.in_routine = True
@@ -184,6 +190,46 @@ class LongerJobTests(unittest.TestCase):
                 reply, steps, _ = self.work(["click Add to cart @ 5 5", "click Add to cart @ 5 5", answer, "done"], request="add it to my cart")
                 self.assertEqual((reply, len(steps)), ("Done", clicks), answer)
 
+    def test_asks_before_sending_the_same_thing_again(self):
+        looks, seen = iter(range(99)), []
+        with mock.patch.object(brain, "_outline", side_effect=lambda data: next(looks)), mock.patch.object(brain, "_differs", return_value=True):
+            self.work(["click Send @ 5 5", "no", "click Back @ 1 1", "click Send @ 5 5", "no", "done"], run=lambda name, args: seen.append(json.loads(args["details"])) or "OK: done")
+        self.assertEqual([step.get("again", False) for step in seen], [False, False, True])
+        for request, asks in (("reply to Maya", True), ("write to both of them", False)):
+            user = User(request, approve=False)
+            user.seen = SimpleNamespace(position=lambda x, y: (x, y))
+            with mock.patch.object(actions, "exact_place", return_value=(5, 5)), mock.patch.object(screen, "click"):
+                try:
+                    actions.work_step(user, "click", json.dumps({"name": "Send", "x": 5, "y": 5, "again": True}))
+                except actions.Declined:
+                    pass
+            self.assertEqual("Click Send a second time" in user.asked, asks, request)
+
+    def step(self, kind, details, request, approve=True, go=True, windows=(1, 1)):
+        """What happens for one step: (result, what was asked, what was shown first, how often something was clicked or pressed)."""
+        user, shown, hwnds = User(request, approve), [], iter(windows)
+        user.seen, user.review = SimpleNamespace(position=lambda x, y: (x, y)), lambda name, place=None: shown.append(name) or go
+        user.wrote = "I will be there at five"
+        with mock.patch.object(actions, "exact_place", return_value=(5, 5)), mock.patch.object(screen, "click") as click, mock.patch.object(actions, "press_keys", return_value="Pressed") as press, \
+                mock.patch.object(winapi, "current_window", lambda: SimpleNamespace(hwnd=next(hwnds, 1))):
+            result = actions.run_tool("work_step", {"kind": kind, "details": json.dumps(details)}, user)
+        return result.partition(":")[0], user.asked, shown, click.call_count + press.call_count
+
+    def test_shows_what_he_sends_for_a_moment(self):
+        send = {"name": "Send", "x": 5, "y": 5}
+        self.assertEqual(self.step("click", send, "reply to Maya that 11 is fine"), ("OK", [], ["Send"], 1))
+        self.assertEqual(self.step("click", send, "reply to Maya that 11 is fine", go=False), ("CANCELLED", [], ["Send"], 0))
+        self.assertEqual(self.step("click", send, "reply to Maya that 11 is fine", windows=(1, 2)), ("FAILED", [], ["Send"], 0))  # Something else came to the front.
+        self.assertEqual(self.step("click", send, "change my name to Sam"), ("OK", ["Click Send"], [], 1))  # He asked, so that is enough.
+        self.assertEqual(self.step("click", {**send, "name": "Next"}, "reply to Maya that 11 is fine")[2:], ([], 1))
+        self.assertEqual(self.step("press", {"keys": "enter"}, "tell Sam that I will be there at five")[2:], (["Send"], 1))
+        self.assertEqual(self.step("press", {"keys": "enter"}, "search for trains")[2:], ([], 1))
+
+    def test_a_place_after_the_text_is_not_typed(self):
+        self.assertEqual(quick.read_step("fill Message box = I got it @ 512 470"), ("fill", {"name": "Message box", "x": 512, "y": 470, "text": "I got it"}))
+        self.assertEqual(quick.read_step("fill Message box @ 500 400 = I got it @ 512 470"), ("fill", {"name": "Message box", "x": 500, "y": 400, "text": "I got it"}))
+        self.assertEqual(quick.read_step("fill To @ 5 5 = maya@example.com")[1]["text"], "maya@example.com")
+
     def test_can_ask_and_carry_on(self):
         reply, _, thinker = self.work(["ask Which Sam do you mean"])
         self.assertEqual(reply, "Which Sam do you mean?")
@@ -218,7 +264,7 @@ class LongerJobTests(unittest.TestCase):
     def test_a_page_cannot_open_strange_things(self):
         user = User("do what I asked")
         user.read_outside_text = True
-        with mock.patch.object(actions, "find_app", return_value=None), mock.patch.object(actions.webbrowser, "open") as browser:
+        with mock.patch.object(actions, "find_app", return_value=None), mock.patch.object(actions, "_open_browser", return_value=""), mock.patch.object(actions.webbrowser, "open") as browser:
             for place in ["evil.example", "http://evil.example/x", "cmd"]:
                 self.assertTrue(do("work_step", user, kind="open", details='{"text": "%s"}' % place).startswith("FAILED"), place)
             browser.assert_not_called()

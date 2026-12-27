@@ -18,6 +18,8 @@ from voices import crowd, speak, speak_telugu
 from voicecontrol import actions, engine, phrases, speech
 from voicecontrol.settings import Settings
 
+engine.names.on_screen = lambda: []  # Never the real screen.
+
 RATE, BLOCK = speech.RATE, speech.BLOCK
 VOICES = (0, 1, 2, 3, 4)  # American, British and Indian English.
 LOUD = 1200  # How loud the room is, on average. Loud talk nearby is about 3000.
@@ -67,7 +69,7 @@ def converse(sound, brain=None):
         position[0] += 1
         return feed[position[0] - 1] if position[0] <= len(feed) else None
     jarvis.recognizer, jarvis.brain, jarvis._in_conversation, jarvis._listen_until = hearing, brain, True, 1e12
-    jarvis.mic = mock.Mock(on=True, silent_for=lambda: 0, replaced=lambda: False, deaf=lambda: False, read=read, pending=lambda: 0, keep=lambda found: None, trim=lambda most: None, flush=lambda: None)
+    jarvis.mic = mock.Mock(on=True, silent_for=lambda: 0, replaced=lambda: False, deaf=lambda: False, muted=lambda now=False: "", read=read, pending=lambda: 0, keep=lambda found: None, trim=lambda most: None, flush=lambda: None)
     for block in blocks((room[-5 * RATE:] * LOUD).astype(np.int16)):  # He has been waiting there for a while.
         jarvis._room.hear(block)
     act = lambda name, args, ctx=None: did.append((name, args, position[0] * BLOCK / RATE)) or "OK: done"

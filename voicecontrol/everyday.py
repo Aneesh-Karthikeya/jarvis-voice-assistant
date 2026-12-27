@@ -148,12 +148,11 @@ def sound_output(ctx, name):
 
 @tool("Mute the microphone or turn it on again. While it is muted, Jarvis can't hear either.", ON)
 def microphone(ctx, on):
-    from comtypes import CLSCTX_ALL
-    from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
-    device = AudioUtilities.GetMicrophone()
-    if device is None:
+    from . import speech
+    mic = getattr(ctx, "mic", None)
+    names = {speech.default_microphone()[1], *((mic.called, mic.borrowed) if mic else ())} - {""}  # He may listen through a second one.
+    if not any([speech.set_muted(name, not on) for name in names]):
         raise ActionError("There is no microphone")
-    device.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None).QueryInterface(IAudioEndpointVolume).SetMute(0 if on else 1, None)
     return "Your microphone is on" if on else "Your microphone is off. I can't hear you now either, so type unmute my microphone in my window when you want it back"
 
 

@@ -20,6 +20,8 @@ from voices import speak
 from voicecontrol import actions, engine, speech
 from voicecontrol.settings import Settings
 
+engine.names.on_screen = lambda: []  # Never the real screen.
+
 RATE = 16000
 gap = lambda seconds: np.zeros(int(RATE * seconds), np.int16)
 marks, parts, length = [], [gap(1.0)], RATE
@@ -52,7 +54,8 @@ sound = (sound * 0.35 + np.random.default_rng(1).normal(0, 25, len(sound))).clip
 
 settings = Settings(voice_replies=True)
 start, did = [0.0], []
-EXPECTED = ["open_website", "set_volume", "open_app", "open_website", "open_website", "set_mute", "set_volume"]
+# "Open Microsoft Edge and open YouTube" said in one go: Edge opens while he is still being spoken to, then YouTube in it.
+EXPECTED = ["open_website", "set_volume", "open_app", "open_website", "open_app", "open_website", "set_mute", "set_volume"]
 
 
 def emit(event, **data):

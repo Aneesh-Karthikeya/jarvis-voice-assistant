@@ -1,17 +1,23 @@
 .venv/
+python/
 __pycache__/
 *.pyc
 .temp/
 .pip-cache/
 
-# Downloaded by install.py
+# Downloaded by the installer
 models/
 ollama/
 
-# Personal data: never commit
-voice profile.dat
+# Personal data and keys: never commit
+*.dat
 memory.json
 routines.json
+wishes.json
+claude projects.json
+claude door.json
+my way of speaking.json
+practice result.txt
 Voice Notes.txt
 tests/real_*.json
 my icon.png
@@ -19,8 +25,8 @@ my badge.png
 jarvis.ico
 *.lnk
 *.log
+*.zip
 .claude/
 backup*/
-claude projects.json
 camera before.json
 Screenshots/

@@ -1,5 +1,6 @@
 """Conversations: when it listens, when it stops, and whose voice it obeys. No sound, models or real actions."""
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -18,6 +19,15 @@ def setUpModule():
     unittest.addModuleCleanup(patch.stop)
 
 
+def ear_for_telugu(words, english, sure, say=lambda english: None):
+    """Stands in for indic.Telugu: it hears these words, whatever is said."""
+    def hear(audio, written=None):
+        if written:
+            written((words, sure))
+        return words, english, sure
+    return mock.Mock(hear=hear, ear=mock.Mock(write=lambda audio: (words, sure)), meaning=lambda words, sure=1.0: english, say=say)
+
+
 class Conversation:
     """An engine whose microphone 'hears' a list of lines. ("other", text) is another person's voice."""
 
@@ -27,15 +37,15 @@ class Conversation:
         self.engine = engine.Engine(self.settings, lambda event, **data: self.events.append((event, data)))
         jobs = self.engine._jobs
         jobs.get = lambda timeout: type(jobs).get(jobs, block=False)  # Don't wait in real time.
-        self.engine.mic = mock.Mock(on=True, silent_for=lambda: 0, replaced=lambda: False, deaf=lambda: False, pending=lambda: 0, read=lambda timeout=0.2: b"")
+        self.engine.mic = mock.Mock(on=True, silent_for=lambda: 0, replaced=lambda: False, deaf=lambda: False, muted=lambda now=False: "", pending=lambda: 0, read=lambda timeout=0.2: b"")
         self.engine.wake = mock.Mock(heard=mock.Mock(side_effect=[wake] + [False] * 99))
-        self.engine.recognizer = mock.Mock(text=lambda audio, quick=False: audio[1], confidence=0.0)
+        self.engine.recognizer = mock.Mock(text=lambda audio, quick=False: audio[1], confidence=0.0, pattern=lambda audio: None)
         self.engine.matcher = mock.Mock(learned=learned, needed=lambda audio: 0.4,
                                         is_owner=lambda audio: (audio[0] == "me", 0.7 if audio[0] == "me" else 0.1))
         self.engine.brain = mock.Mock(ask=self.ask)
         self.engine.wake.skip = 4
 
-    def ask(self, request, run, stopped, look, saw, settled):
+    def ask(self, request, run, stopped, look, saw, settled, heard=None):
         return None if "she told him" in request else f"answered {request}"
 
     def record(self, mic, stopped, start_timeout=6, give_way=lambda: False, **_):
@@ -210,7 +220,7 @@ class ConversationTests(unittest.TestCase):
             return audio
         now = [None]
         talk.record = heard
-        talk.engine.recognizer = mock.Mock(text=lambda audio, quick=False: audio[1][0], english=lambda audio: audio[1][2], telugu=lambda audio, sense, foreign=True, tries="all": audio[1][3:5], command=lambda audio, sense: "")
+        talk.engine.recognizer = mock.Mock(text=lambda audio, quick=False: audio[1][0], english=lambda audio: audio[1][2], telugu=lambda audio, sense, foreign=True, tries="all": audio[1][3:5], command=lambda audio, sense: "", pattern=lambda audio: None)
         talk.engine.voice = mock.Mock(speaks_telugu=True)
         return talk
 
@@ -239,15 +249,262 @@ class ConversationTests(unittest.TestCase):
         heard = {"weather": ("ఇక్కడ చాలా చీకటిగా ఉంది వెలుగు పెంచు", "It's very dark here, increase the light", 0.95), "rule": ("కంప్యూటర్ని ఆఫ్ చెయ్యి", "Turn off the computer", 0.7), "unsure": ("కవోమ కులో అది చెయ్యి", "Do that in kavoma", 0.7)}
         for name, answered, done in (("weather", True, []), ("rule", False, ["power"]), ("unsure", False, [])):
             talk = self.speaks(("nonsense", -1.1, 0.01, "", "some thing"))
-            talk.engine.free_telugu = mock.Mock(hear=lambda audio: heard[name], say=lambda english: "తెలుగు " + english)
+            talk.engine.free_telugu = ear_for_telugu(*heard[name], say=lambda english: "తెలుగు " + english)
             with mock.patch.object(talk.engine, "confirm", return_value=True):
                 self.assertEqual(talk.run(), done, name)
             self.assertEqual(any("answered It's very dark" in reply and reply.startswith("తెలుగు") for reply in talk.replies()), answered, (name, talk.replies()))
 
+    def clicks_by_name(self, words, screens, sure=0.95, **more):
+        """What he clicks after a sentence in Telugu, with these names on the screen: when he starts to speak, and when he pauses."""
+        talk = self.speaks(("nonsense", -1.1, 0.01, "", "some thing"), **more)
+        record, shown = talk.record, [[engine.names.Thing(name, (n, n)) for n, name in enumerate(names)] for names in screens]
+
+        def heard(mic, stopped, early=None, during=None, **options):
+            def pause(audio):
+                during([], True)
+                return early(audio)
+            return record(mic, stopped, early=pause, **options)
+
+        talk.record, talk.engine.free_telugu = heard, ear_for_telugu(words, "Something else entirely now", sure)
+        with mock.patch.object(engine.names, "on_screen", side_effect=lambda: shown[0] if len(shown) == 1 else shown.pop(0)), mock.patch.object(actions, "_apps", [{"Name": "Word", "AppID": "w"}]):
+            talk.run()
+        return talk
+
+    def test_clicks_by_a_name_said_in_telugu(self):
+        page = ["Classwork", "New assignment: PCA", "New assignment: SVM", "Lab record submission", "Word", "Turn in"]
+        for words, name in (("పీసీఏ అసైన్మెంట్ ఓపెన్ చెయ్యి", "New assignment: PCA"), ("ల్యాబ్ రికార్డ్ ఓపెన్ చెయ్యి", "Lab record submission")):
+            talk = self.clicks_by_name(words, [page])
+            self.assertEqual([(tool, args["name"]) for tool, args in talk.ran], [("click_named", name)], words)
+            self.assertIn(("heard", {"text": f"{words} (open {name})"}), [(event, {"text": data["text"].replace("Open", "open")}) for event, data in talk.events if event == "heard"])
+
+    def test_telugu_that_was_written_down_in_english_words(self):
+        page = ["Time Table", "New assignment: PCA", "New assignment: SVM", "Word", "Subscribe"]
+        for text, done in (("Time table open jai", ("click_named", "Time Table")), ("SVN assignment, OpenG", ("click_named", "New assignment: SVM")), ("YouTube, open chayee", ("open_website", None)), ("Assignment open chai", None), ("Subscribe click chey", None)):
+            talk = self.speaks((text, -0.4, 0.9, "", "some thing"))
+            record = talk.record
+
+            def heard(mic, stopped, early=None, during=None, **options):
+                return record(mic, stopped, early=lambda audio: (during([], True), early(audio))[1], **options)
+            talk.record, talk.engine.free_telugu = heard, None
+            with mock.patch.object(engine.names, "on_screen", return_value=[engine.names.Thing(name, (n, n)) for n, name in enumerate(page)]), mock.patch.object(actions, "_apps", [{"Name": "Word", "AppID": "w"}]):
+                talk.run()
+            first = next(((tool, args.get("name") if tool == "click_named" else None) for tool, args in talk.ran if tool != "open_app"), None)  # There is no such app.
+            self.assertEqual(first, done, text)
+
+    def test_telugu_names_in_english_sentences(self):
+        page = ["Srivalli Lyrical Video", "Dabidi Dibidi - Full Video", "New assignment: SVM", "New assignment: PCA", "Home"]
+        for text, sure, words, clicked in (("Place Vivaldi", -0.6, "ప్లే శ్రీవల్లి", "Srivalli Lyrical Video"), ("Open the SVN assignment", -0.1, "", "New assignment: SVM"), ("Play the bidi dbidi", -0.4, "ప్లే దబిడి దిబిడి", "Dabidi Dibidi - Full Video"),
+                                           ("play push pass on", -0.6, "ప్లే పుష్పా సాన్", None), ("Open the PDF assignment", -0.1, "ఓపెన్ ద పీసీఏ అసైన్మెంట్", None)):
+            talk = self.speaks((text, sure, 0.97, "", ""))
+            record = talk.record
+
+            def heard(mic, stopped, early=None, during=None, **options):
+                return record(mic, stopped, early=lambda audio: (during([], True), early(audio))[1], **options)
+            talk.record, talk.engine.free_telugu = heard, ear_for_telugu(words, "Something else entirely now", 0.95)
+            with mock.patch.object(engine.names, "on_screen", return_value=[engine.names.Thing(name, (n, n)) for n, name in enumerate(page)]):
+                talk.run()
+            self.assertEqual(next((args["name"] for tool, args in talk.ran if tool == "click_named"), None), clicked, text)
+            self.assertTrue(clicked is None or not talk.engine.telugu, text)  # It was an English sentence, so he stays in English.
+            if "push" in text:  # That one isn't on the screen, so it is played from YouTube.
+                self.assertEqual([args for tool, args in talk.ran], [{"query": "పుష్పా", "site": "youtube", "play": True}])
+
+    def test_asks_the_ear_for_telugu_if_the_verb_comes_last(self):
+        for text, clicked in (("Maya mail open tree", True), ("", True), ("Love, Record, Open, Cherry", True), ("tell me about the lab", False)):
+            talk = self.speaks((text, -0.1 if text else -9.0, 0.97, "", ""))
+            record = talk.record
+
+            def heard(mic, stopped, early=None, during=None, **options):
+                return record(mic, stopped, early=lambda audio: (during([], True), early(audio))[1], **options)
+            talk.record, talk.engine.free_telugu = heard, ear_for_telugu("ల్యాబ్ రికార్డు ఓపెన్ చెయి", "Something else entirely now", 0.95)
+            with mock.patch.object(engine.names, "on_screen", return_value=[engine.names.Thing("Lab record", (1, 1)), engine.names.Thing("Stream", (2, 2))]):
+                talk.run()
+            self.assertEqual("click_named" in [tool for tool, _ in talk.ran], clicked, text)
+
+    def test_names_in_a_password_manager_stay_here(self):
+        jarvis = engine.Engine(Settings(voice_replies=False), lambda event, **data: None)
+        name = engine.names.Thing("a name", (1, 1))
+        with mock.patch.object(engine.names, "on_screen", return_value=[name]):
+            for process, only, there in (("chrome", "", [name]), ("Bitwarden", "", None), ("chrome", "word", None), ("word", "word", [name])):
+                with mock.patch.object(engine.winapi, "current_window", return_value=mock.Mock(process=process)), mock.patch("voicecontrol.screen.only_app", only):
+                    self.assertEqual(jarvis.things(), there, process)
+            jarvis.behind = 5
+            self.assertIsNone(jarvis.things())
+
+    def test_claude_thinks_while_the_other_ear_still_listens(self):
+        for text, sure, begun in (("reply to this one", -0.2, True), ("reply to this one", -0.6, False), ("data relayable", -0.2, False), ("volume 40", -0.2, False)):
+            talk = self.speaks((text, sure, 0.97, "", ""))
+            order = []
+            talk.engine.free_telugu, talk.engine.brain = ear_for_telugu("ఏదో మాట", "some word", 0.3), mock.Mock(use_big=lambda: True, ask=lambda *args, **more: "")
+            talk.engine.brain.think_ahead = lambda request, *more: order.append("claude")
+            with mock.patch.object(engine.commands, "certain", lambda *hearings: order.append("comparing the ears") or ""):
+                talk.run()
+            self.assertEqual(order[:1] == ["claude"], begun, (text, order))
+
+    def test_a_translation_that_nearly_has_the_name(self):
+        page = [engine.names.Thing(name, (number, 1)) for number, name in enumerate(("New assignment: PCA", "New assignment: SVM", "Home"))]
+        for meaning, clicked in (("Open PCI assignment", "New assignment: PCA"), ("Open the lab record", None)):
+            talk = self.speaks(("nonsense words here", -1.1, 0.01, "", "some thing"))
+            record = talk.record
+            talk.record = lambda mic, stopped, early=None, during=None, **options: record(mic, stopped, early=lambda audio: (during([], True), early(audio))[1], **options)
+            talk.engine.free_telugu = ear_for_telugu("ఏదో ఒక మాట ఇక్కడ ఉంది", meaning, 0.9)
+            with mock.patch.object(engine.names, "on_screen", return_value=page):
+                talk.run()
+            self.assertEqual(next((args["name"] for tool, args in talk.ran if tool == "click_named"), None), clicked)
+
+    def test_what_claude_worked_out_twice_is_done_at_once(self):
+        page = [engine.names.Thing(name, (number, 1)) for number, name in enumerate(("Classwork", "People", "Marks"))]
+        for there, asked, clicked in ((page, 2, 3), (page[1:], 3, 2)):  # Without it on the screen, Claude has to look again.
+            talk = self.speaks(*[("bring up everything my teacher uploaded for us", -0.1, 0.97, "", "")] * 3, learned=True)
+            talk.engine.matcher.threshold, talk.engine.matcher.is_owner = 0.44, lambda audio: (True, 0.7)
+            questions = []
+
+            def ask(request, run, *_, **__):
+                questions.append(request)
+                run("click_named", {"name": "Classwork", "x": 0, "y": 1})
+                return "(done)"
+            talk.engine.brain.ask = ask
+            seen = lambda *_, **__: page if len(questions) < 2 else there
+            with mock.patch.object(engine.names, "on_screen", seen), mock.patch.object(talk.engine, "_app_in_front", lambda: "chrome"), mock.patch.object(talk.engine, "things", seen):
+                talk.run()
+            self.assertEqual((len(questions), len([1 for tool, _ in talk.ran if tool == "click_named"])), (asked, 3), talk.events)
+
+    def test_things_are_remembered_by_their_real_names(self):
+        talk = Conversation([])
+        there = [engine.names.Thing("Bank, Your statement is ready, 3 Dec", (500, 100)), engine.names.Thing("Maya, Meeting tomorrow", (500, 200)), engine.names.Thing("Maya, Lunch", (500, 300))]
+        talk.engine.seen = mock.Mock(position=lambda x, y: (x, y))
+
+        def click(name, y):
+            return "work_step", {"kind": "click", "details": engine.json.dumps({"name": name, "x": 480, "y": y})}
+        for steps, kept in (([click("Your statement", 110)], ["Bank, Your statement is ready, 3 Dec"]), ([click("Maya", 205)], ["Maya, Meeting tomorrow"]), ([click("Statement button", 100)], []), ([click("Your statement", 700)], []),
+                            ([click("Your statement", 110), click("Reply", 90)], ["Bank, Your statement is ready, 3 Dec", "Reply"]), ([click("Your statement", 110), click("the arrow", 90)], [])):
+            talk.engine._steps, talk.engine._listed = steps, {"Reply", "Forward"}
+            self.assertEqual([args["name"] for _, args in talk.engine._by_their_names(there)], kept, steps)
+
+    def test_what_was_missed_is_learned_when_it_is_said_again(self):
+        page = [engine.names.Thing(name, (number, 1)) for number, name in enumerate(("Clear all", "Expand", "Home"))]
+        for score, learned in ((0.7, True), (0.42, False)):  # Only from the user's own voice.
+            talk = self.speaks(("Clear hall sheena", -0.9, 0.2, "", ""), ("Clear all", -0.05, 0.97, "", ""), ("Clear hall sheena", -0.9, 0.2, "", ""), learned=True)
+            talk.engine.matcher.threshold, talk.engine.matcher.is_owner = 0.44, lambda audio, score=score: (True, score)
+            talk.engine.free_telugu = ear_for_telugu("క్లియర్ హాల్ షీనా", "", 0.3)
+            record = talk.record
+            talk.record = lambda mic, stopped, early=None, during=None, **options: record(mic, stopped, early=lambda audio: (during([], True), early(audio))[1], **options)
+            with mock.patch.object(engine.names, "on_screen", return_value=page):
+                talk.run()
+            self.assertEqual([args.get("name") for _, args in talk.ran], ["Clear all"] * (1 + learned), score)
+
+    def test_a_command_is_known_by_its_sound(self):
+        """The words were nonsense, but it sounded like it did before."""
+        from tests.test_sounds import said
+        lines = [("Warping crow", -0.9, 0.4, "", ""), ("Open Chrome", -0.05, 0.97, "", ""), ("Walking grow", -0.8, 0.4, "", "")]
+        for score, times in ((0.7, 2), (0.42, 1)):  # What isn't surely the user's voice is never learned from.
+            talk = self.speaks(*lines, learned=True)
+            jarvis = talk.engine
+            jarvis.matcher.threshold, jarvis.matcher.is_owner = 0.44, lambda audio, score=score: (True, score)
+            jarvis.free_telugu = ear_for_telugu("", "", 0.0)
+            jarvis._sounds._save_soon = lambda: None
+            jarvis._helpers = mock.Mock(submit=lambda work, *args, **more: (lambda done: mock.Mock(result=lambda *_: done, done=lambda: True))(work(*args, **more)))
+            jarvis.recognizer.pattern = lambda audio: said(7, 24, seed=len(audio[1][0]))
+            talk.run()
+            self.assertEqual([tool for tool, _ in talk.ran], ["open_app"] * times, (score, talk.events))
+            self.assertEqual(len(jarvis._sounds), times - 1)
+
+    def test_a_sure_command_is_not_changed_by_its_sound(self):
+        from tests.test_sounds import said
+        talk = self.speaks(("Next song", -0.05, 0.97, "", ""), learned=True)
+        talk.engine.matcher.threshold = 0.44
+        for number in range(12):
+            talk.engine._sounds._kept[f"open app {number}"] = [said(number)]
+        talk.engine.recognizer.pattern = lambda audio: said(3)
+        talk.run()
+        self.assertEqual([tool for tool, _ in talk.ran], ["media"])
+
+    def test_on_is_not_off(self):
+        for other_ear, careful, done in (("టర్న్ ఆఫ్ వైఫై", "Turn off WiFi", False), ("టర్న్ ఆఫ్ వైఫై", "", False), ("టర్న్ ఆఫ్ వైఫై", "Turn on WiFi", True), ("టర్న్ ఆన్ వైఫై", "Turn off WiFi", True)):
+            talk = self.speaks(("Turn on WiFi", -0.2, 0.97, "", ""))
+            talk.engine.recognizer.text = lambda audio, quick=False: "Turn on WiFi" if quick else careful
+            talk.engine.free_telugu = ear_for_telugu(other_ear, "", 0.95)
+            talk.run()
+            self.assertEqual(talk.ran, [("switch_wireless", {"device": "wifi", "on": done})], (other_ear, careful))
+
+    def test_press_is_about_keys_or_a_button(self):
+        page = [engine.names.Thing(name, (number, 1)) for number, name in enumerate(("Clear all", "Enter", "Home"))]
+        for text, done in (("press clear all", ("click_named", "Clear all")), ("press enter", ("press_keys", "enter")), ("press control c", ("press_keys", "ctrl+c")), ("clear all", ("click_named", "Clear all"))):
+            talk = self.speaks((text, -0.05, 0.97, "", ""))
+            record = talk.record
+            talk.record = lambda mic, stopped, early=None, during=None, **options: record(mic, stopped, early=lambda audio: (during([], True), early(audio))[1], **options)
+            with mock.patch.object(engine.names, "on_screen", return_value=page):
+                talk.run()
+            tool, args = talk.ran[0]
+            self.assertEqual((tool, args.get("name") or args.get("keys")), done, text)
+
+    def test_half_a_sentence_is_dropped_when_the_user_speaks_on(self):
+        """క్లాస్ వర్క్ మీద … క్లిక్ చెయ్యి: at the short pause he puzzled over the first half for 1.8 seconds, and heard nothing."""
+        talk = self.speaks(("click on class work", -0.6, 0.97, "", ""))
+        jarvis, record, answers = talk.engine, talk.record, []
+        jarvis.mic.waiting = lambda: ["sound"]
+        jarvis.recognizer.command = mock.Mock(return_value="")
+
+        def heard(mic, stopped, early=None, **options):
+            return record(mic, stopped, early=lambda audio: answers.append(early(audio)), **options)
+        talk.record = heard
+        with mock.patch.object(engine.speech, "goes_on", side_effect=[True, True, True] + [False] * 99), mock.patch.object(engine.speech, "only_silence", return_value=True):
+            talk.run(steps=2)
+        self.assertEqual(answers, [None])
+        jarvis.recognizer.command.assert_not_called()
+
+    def test_common_commands_with_an_accent(self):
+        """As the two ears really wrote them down. Neither has the command, but both together sound like only one."""
+        for text, sure, words, tool, args in (("Data Relayable", -0.86, "బ్యాటరీ లెవెల్", "system_info", {"what": "battery"}), ("", -9.0, "ఓపెం వాట్సాప్", "open_app", {"name": "whatsapp"}), ("Open Watson", -0.33, "ఓపెన్ వాట్సాప్", "open_app", {"name": "whatsapp"}),
+                                              ("Volume up", -0.56, "వాల్యూ", "set_volume", {"change": 10}), ("", -9.0, "క్లోజ్ దత్యాప్", "press_keys", {"keys": "ctrl+w"}), ("Volume 45", -0.5, "వాల్యూమ్ ఫార్టీ ఫైవ్", "set_volume", {"level": 45})):
+            talk = self.speaks((text, sure, 0.5, *(("", "") if "45" in text else ("volume 50", "volume yabhai cheyyi"))))
+            talk.engine.free_telugu = ear_for_telugu(words, "Something else entirely now", 0.9)
+            with mock.patch.object(engine, "find_app", lambda name, minimum=0.6: name if name.lower() == "whatsapp" else None):
+                talk.run()
+            self.assertEqual([(name, {key: value for key, value in each.items()}) for name, each in talk.ran][:1], [(tool, args)], text)
+
+    def test_never_acts_on_the_same_words_again_and_again(self):
+        """"వాల్యూమ్ తగ్గించు" was written down as "Volume 1, Volume 1, ...", and he set it to 1 while it was still being said."""
+        stutter = ", ".join(["Volume 1"] * 11)
+        jarvis = engine.Engine(Settings(voice_replies=False), lambda event, **data: None)
+        jarvis.recognizer = mock.Mock(text=lambda audio, quick=False: stutter, confidence=-0.1)
+        jarvis.recognizer.english = lambda audio: 0.97
+        self.assertEqual(jarvis._first_words(np.zeros(16000, np.int16), False), ("", False))
+        for text, english, done in (("Volume 1, Volume 1, Vol", 0.97, False), ("Open Chrome, open Word and mute", 0.97, True), ("Open Chrome, open Word and mute", 0.1, False)):
+            jarvis.recognizer = mock.Mock(text=lambda audio, quick=False: text, confidence=-0.1, english=lambda audio: english)
+            self.assertEqual(jarvis._first_words(np.zeros(16000, np.int16), False), (text, True) if done else ("", False))
+        self.assertEqual(self.speaks((stutter, -0.1, 0.97, "", "")).run(), [])
+        self.assertEqual(self.speaks((stutter, -0.1, 0.02, "volume down", "volume tagginchu")).run(), ["set_volume"])
+
+    def test_an_answer_counts_however_long_the_silence_after_it_was(self):
+        """The sound of the time he needed to understand comes in at once afterwards. The right answer was thrown away then."""
+        for quiet, done in ((True, ["set_volume"]), (False, [])):
+            jarvis = engine.Engine(Settings(voice_replies=False), lambda event, **data: None)
+            jarvis.mic, jarvis._in_conversation, jarvis._listen_until, ran = mock.Mock(waiting=lambda: []), True, 1e12, []
+            jarvis.recognizer = mock.Mock(text=lambda audio, quick=False: "volume 40" if quick else "", confidence=0.0, sure=True)
+
+            def record(mic, stopped, early=None, **options):
+                early(np.zeros(16000, np.int16))
+                return np.zeros(16000 * 4, np.int16)
+            with mock.patch.object(engine.speech, "record_command", record), mock.patch.object(engine.speech, "only_silence", return_value=quiet), mock.patch.object(engine, "run_tool", lambda name, args, ctx: ran.append(name) or "OK: done"):
+                jarvis._listen()
+            self.assertEqual(ran, done)
+
+    def test_in_doubt_a_telugu_name_goes_the_usual_way(self):
+        page = ["Classwork", "New assignment: PCA", "New assignment: SVM", "Word", "Turn in"]
+        for words, sure in (("అసైన్మెంట్ ఓపెన్ చెయ్యి", 0.95), ("వర్డ్ ఓపెన్ చెయ్యి", 0.95), ("టర్న్ ఇన్ క్లిక్ చెయ్యి", 0.95), ("పీసీఏ అసైన్మెంట్ ఓపెన్ చెయ్యి", 0.4), ("పీసీఏ అసైన్మెంట్ బాగుంది", 0.95)):
+            self.assertNotIn("click_named", [tool for tool, _ in self.clicks_by_name(words, [page], sure).ran], words)
+
+    def test_a_voice_may_match_through_the_other_microphone(self):
+        for through_it, score, done in (("me", 0.6, True), ("other", 0.1, False)):
+            jarvis = engine.Engine(Settings(voice_replies=False), lambda event, **data: None)
+            jarvis.mic = mock.Mock(elsewhere=lambda length: np.full(length, 7, np.int16))
+            jarvis.matcher = mock.Mock(learned=True, needed=lambda audio: 0.44, is_owner=lambda audio: (True, score) if audio[0] == 7 and through_it == "me" else (False, 0.1))
+            self.assertEqual(jarvis._is_owner(np.zeros(900, np.int16)), done)
+
     def test_asks_before_the_ai_turns_the_pc_off_because_of_a_translation(self):
         for answer, done in ((True, ["power"]), (False, [])):
             talk = self.speaks(("nonsense", -1.1, 0.01, "", "some thing"))
-            talk.engine.free_telugu = mock.Mock(hear=lambda audio: ("స్క్రీన్ నిల్లాప్ చేసేయ ఇప్పుడు", "Stop the screen now please", 0.95), say=lambda english: None)
+            talk.engine.free_telugu = ear_for_telugu("స్క్రీన్ నిల్లాప్ చేసేయ ఇప్పుడు", "Stop the screen now please", 0.95)
             talk.engine.brain.ask = lambda request, run, *more: run("power", {"action": "sleep"})
             with mock.patch.object(talk.engine, "confirm", return_value=answer) as asked:
                 self.assertEqual(talk.run(), done)
@@ -257,7 +514,7 @@ class ConversationTests(unittest.TestCase):
         for tool, args, done in (("set_volume", {"level": 5}, ["set_volume"]), ("power", {"action": "shutdown"}, []), ("delete_file", {"name": "x"}, []), ("run_powershell", {"command": "x"}, [])):
             talk = self.speaks(("nonsense", -1.1, 0.01, "", "some thing"), learned=True)
             talk.engine.matcher.telugu, talk.engine.matcher.threshold, talk.engine.matcher.is_owner = None, 0.44, lambda audio: (False, 0.35)
-            talk.engine.free_telugu = mock.Mock(hear=lambda audio: ("ఇది చాలా పెద్ద మాట", "do something for me please now", 0.95), say=lambda english: None)
+            talk.engine.free_telugu = ear_for_telugu("ఇది చాలా పెద్ద మాట", "do something for me please now", 0.95)
             talk.engine.brain.ask = lambda request, run, *more: run(tool, args)
             with mock.patch.object(talk.engine, "confirm", return_value=True):
                 self.assertEqual(talk.run(), done, tool)
@@ -415,6 +672,62 @@ class OwnerTests(unittest.TestCase):
         silent.run(steps=1)
         silent.engine.matcher.learn.assert_not_called()
         self.assertIn("learn_done", [event for event, _ in silent.events])
+
+
+class PracticeTests(unittest.TestCase):
+    def practice(self, hears, **more):
+        """hears(line, number of the try): what both ears make of a line that is read aloud, or None if nobody speaks."""
+        talk, tries, shown = Conversation([], learned=True, **more), {}, []
+        jarvis = talk.engine
+        jarvis.matcher.threshold, jarvis.matcher.is_owner, jarvis.voice = 0.4, lambda audio: (True, 0.8), None
+        now = [("", "")]
+
+        def record(mic, stopped, early=None, during=None, **_):
+            line = [data["text"] for event, data in talk.events if event == "learn"][-1]
+            tries[line] = tries.get(line, 0) + 1
+            shown.append(line)
+            said = hears(line, tries[line])
+            if said is None:
+                return None
+            now[0] = said
+            sound = engine.np.ones(16000, engine.np.int16)
+            during([sound], True)
+            early(sound)
+            return sound
+        jarvis.recognizer = mock.Mock(text=lambda audio, quick=False: now[0][0], english=lambda audio: 0.9, telugu=lambda *_, **__: ("", ""), command=lambda *_: "", pattern=lambda audio: None)
+        type(jarvis.recognizer).confidence = mock.PropertyMock(side_effect=lambda: -0.1 if engine.phrases.parse_steps(now[0][0]) else -0.6)
+        type(jarvis.recognizer).sure = mock.PropertyMock(side_effect=lambda: bool(engine.phrases.parse_steps(now[0][0])))
+        jarvis.free_telugu = mock.Mock(hear=lambda audio, written=None: written and written((now[0][1], 0.9)) or (now[0][1], "", 0.9), ear=mock.Mock(write=lambda audio: (now[0][1], 0.9)), meaning=lambda *_, **__: "", say=lambda english: None)
+        with tempfile.TemporaryDirectory(prefix="jarvis-test-") as place, mock.patch.object(engine.ownway, "PRACTICED", engine.ownway.Path(place) / "result.txt"):
+            jarvis._own = engine.ownway.OwnWay(engine.ownway.Path(place) / "way.json")
+            jarvis.practice()
+            talk.record = record
+            talk.run(steps=1)
+            kept = engine.ownway.PRACTICED.read_text(encoding="utf-8") if engine.ownway.PRACTICED.exists() else ""
+        return talk, shown, kept
+
+    def test_what_is_misheard_is_learned_and_nothing_is_done(self):
+        plain = dict(engine.PRACTICE)
+        talk, shown, kept = self.practice(lambda line, number: ("Warping crow", "వార్పింగ్ క్రో") if line == "Open Chrome" else (plain[line], ""))
+        self.assertEqual(talk.ran, [])  # Reading "Mute" aloud doesn't mute anything.
+        self.assertEqual(len(shown), len(engine.PRACTICE) + 1)  # Only that one was read again, and then it was known.
+        self.assertEqual(talk.engine._own.known("Warping crow", "వార్పింగ్ క్రో"), "open chrome")
+        self.assertIn("learned: Open Chrome", kept)
+        self.assertIn("Warping crow | వార్పింగ్ క్రో", kept)
+        self.assertEqual(kept.count("at once"), len(engine.PRACTICE) - 1)
+        self.assertIn(f"I understood {len(engine.PRACTICE) - 1} of {len(engine.PRACTICE)} at once, and learned how 1 more sound from you.", [data["text"] for event, data in talk.events if event == "info"])
+        self.assertFalse(talk.engine._practicing)
+        self.assertIsNotNone(talk.engine.brain)
+
+    def test_nobody_speaks(self):
+        talk, shown, kept = self.practice(lambda line, number: None)
+        self.assertEqual((talk.ran, len(shown), kept), ([], 2, ""))
+        self.assertIn("learn_done", [event for event, _ in talk.events])
+
+    def test_every_line_is_a_command_that_does_no_harm(self):
+        for line, command in engine.PRACTICE:
+            steps = engine.phrases.parse_steps(command)
+            self.assertTrue(steps and engine.ownway._harmless(command, steps), line)
 
 
 class QuickTests(unittest.TestCase):

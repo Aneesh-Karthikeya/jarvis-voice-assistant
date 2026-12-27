@@ -191,7 +191,7 @@ class PhraseTests(unittest.TestCase):
         self.assertFalse(engine.is_complete("When I say study mode, open Word"))
 
     def test_open_falls_back_to_the_website(self):
-        with mock.patch.object(actions, "find_app", return_value=None), mock.patch.object(actions.webbrowser, "open") as browser:
+        with mock.patch.object(actions, "find_app", return_value=None), mock.patch.object(actions, "_open_browser", return_value=""), mock.patch.object(actions.webbrowser, "open") as browser:
             self.assertEqual(actions.run_tool("open_app", {"name": "Gmail"}, User()), "OK: Opening mail.google.com")
             browser.assert_called_once_with("https://mail.google.com")
             self.assertTrue(actions.run_tool("open_app", {"name": "Photoshop"}, User()).startswith("FAILED"))

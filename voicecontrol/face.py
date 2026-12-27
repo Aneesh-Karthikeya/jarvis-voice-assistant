@@ -174,7 +174,7 @@ class HandView(tk.Toplevel):
 class Badge(tk.Toplevel):
     """Shown at the top right of the screen while Jarvis is active. Mouse clicks go straight through it."""
 
-    ACTIVE = {"listening", "thinking", "speaking", "confirming", "learning"}
+    ACTIVE = {"listening", "busy", "thinking", "speaking", "confirming", "learning"}
     SIZE = 130
 
     def __init__(self, parent, get_level):
@@ -219,3 +219,258 @@ class Badge(tk.Toplevel):
         self._label.configure(image=self._picture)
         self.attributes("-alpha", self._alpha)
         self.after(45, self._frame)
+
+
+class Pointer(tk.Toplevel):
+    """A ring around the place he is showing, with a few words beside it. Mouse clicks go straight through it."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.withdraw()
+        self.overrideredirect(True)
+        clear = "#%02x%02x%02x" % KEY
+        self.attributes("-topmost", True, "-transparentcolor", clear)
+        self._scale = parent._get_window_scaling()
+        self._ring = round(34 * self._scale)  # Its radius.
+        self._canvas = tk.Canvas(self, bg=clear, highlightthickness=0, bd=0)
+        self._canvas.pack(fill="both", expand=True)
+        self._moment, self._middle, self._shown = 0.0, (0, 0), False
+        self.update_idletasks()
+        pass_clicks_through(self)
+
+    @staticmethod
+    def layout(place, words: tuple[int, int], ring: int, area: tuple[int, int, int, int]) -> tuple:
+        """Where the window goes, the ring in it, and the words in it. The words go above the ring if there is no room below."""
+        room, (wide, high) = round(ring * 1.5), words
+        x, y = place
+        left = min(max(x - wide // 2, area[0]), max(area[0], area[2] - wide))
+        left = min(left, x - room)
+        right = max(left + wide, x + room)
+        below = y + room + high <= area[3]
+        top = y - room - (0 if below else high)
+        return (left, top, right - left, 2 * room + high), (x - left, y - top), (min(max(x - left, wide // 2), right - left - wide // 2), 2 * room + high // 2 if below else high // 2)
+
+    def show(self, place, text: str) -> None:
+        """place is on the desktop, in pixels. Without one, only the words are shown, at the bottom of the screen. Neither: hide it."""
+        canvas, edge = self._canvas, round(10 * self._scale)
+        canvas.delete("all")
+        if not text:
+            self._shown = False
+            self.withdraw()
+            return
+        words = canvas.create_text(0, 0, text=text, fill="white", font=("Segoe UI Semibold", 13), width=round(420 * self._scale), justify="center")
+        left, top, right, bottom = canvas.bbox(words)
+        size = right - left + 2 * edge, bottom - top + 2 * edge
+        area = self._screen_around(place)
+        if place is None:
+            box, self._middle, middle = ((area[0] + area[2] - size[0]) // 2, area[3] - size[1] - 6 * edge, *size), None, (size[0] // 2, size[1] // 2)
+        else:
+            box, self._middle, middle = self.layout(place, size, self._ring, area)
+        half = size[0] // 2, size[1] // 2
+        canvas.create_rectangle(middle[0] - half[0] + 1, middle[1] - half[1] + 1, middle[0] + half[0] - 1, middle[1] + half[1] - 1, fill="#141230", outline="#40E0D0", width=max(1, round(self._scale)))
+        canvas.coords(words, *middle)
+        canvas.tag_raise(words)
+        self.geometry(f"{box[2]}x{box[3]}+{box[0]}+{box[1]}")
+        self.deiconify()
+        self.attributes("-topmost", True)
+        if not self._shown:
+            self._shown = True
+            self._pulse()
+
+    @staticmethod
+    def _screen_around(place) -> tuple[int, int, int, int]:
+        """The screen this place is on, without the taskbar."""
+        info = (w.DWORD * 10)()
+        info[0] = ctypes.sizeof(info)
+        point = w.POINT(*(place or (0, 0)))
+        winapi.user32.MonitorFromPoint.restype, winapi.user32.MonitorFromPoint.argtypes = w.HANDLE, [w.POINT, w.DWORD]
+        winapi.user32.GetMonitorInfoW(w.HANDLE(winapi.user32.MonitorFromPoint(point, 2)), ctypes.byref(info))
+        return tuple(ctypes.c_long(value).value for value in info[5:9])
+
+    def _pulse(self) -> None:
+        if not self._shown:
+            return
+        self._canvas.delete("ring")
+        if self._middle:
+            self._moment += 0.09
+            x, y = self._middle
+            for part, color, line in ((1.0, "#40E0D0", 4), (1.0 + 0.35 * (self._moment % 1), "#8AF3E8", 2)):
+                size = self._ring * part
+                self._canvas.create_oval(x - size, y - size, x + size, y + size, outline=color, width=line * self._scale, tags="ring")
+        self.after(45, self._pulse)
+
+
+class Board(tk.Toplevel):
+    """The layer that marks are drawn on, over all screens. Clicks go through it, except while the user draws by hand."""
+
+    def __init__(self, parent, drawing, changed=lambda: None):
+        super().__init__(parent)
+        self.withdraw()
+        self.overrideredirect(True)
+        clear = "#%02x%02x%02x" % KEY
+        self.attributes("-topmost", True, "-transparentcolor", clear)
+        self._drawing, self._scale, self._parent, self._changed = drawing, parent._get_window_scaling(), parent, changed
+        self._canvas = tk.Canvas(self, bg=clear, highlightthickness=0, bd=0)
+        self._canvas.pack(fill="both", expand=True)
+        self._glow = glow = tk.Toplevel(parent)  # Highlights shine through, so they have a layer of their own.
+        glow.withdraw()
+        glow.overrideredirect(True)
+        glow.attributes("-topmost", True, "-transparentcolor", clear, "-alpha", 0.38)
+        self._shine = tk.Canvas(glow, bg=clear, highlightthickness=0, bd=0)
+        self._shine.pack(fill="both", expand=True)
+        glow.update_idletasks()
+        pass_clicks_through(glow)
+        self._pad = self._bar = None  # While drawing by hand: what catches the mouse, and the colors to choose from.
+        self._color, self._line = "red", None
+        self.update_idletasks()
+        pass_clicks_through(self)
+
+    @property
+    def drawing_by_hand(self) -> bool:
+        return self._pad is not None
+
+    @staticmethod
+    def _all_screens() -> tuple[int, int, int, int]:
+        return tuple(winapi.user32.GetSystemMetrics(number) for number in (76, 77, 78, 79))  # left, top, width, height
+
+    def refresh(self) -> None:
+        marks = self._drawing.snapshot()
+        bright = [mark for mark in marks if mark.kind == "highlight"]
+        if not bright:
+            self._glow.withdraw()
+        if not marks and not self._pad:
+            self.withdraw()
+            return
+        self._left, self._top, wide, high = self._all_screens()
+        self.geometry(f"{wide}x{high}{self._left:+d}{self._top:+d}")
+        self._canvas.delete("all")
+        for mark in marks:
+            if mark.kind != "highlight":
+                self.paint(self._canvas, mark, self._left, self._top, self._scale)
+        if bright:
+            self._shine.delete("all")
+            for mark in bright:
+                self.paint(self._shine, mark, self._left, self._top, self._scale)
+            self._glow.geometry(f"{wide}x{high}{self._left:+d}{self._top:+d}")
+            self._glow.deiconify()
+            self._glow.attributes("-topmost", True)
+        self.deiconify()
+        self.attributes("-topmost", True)
+        for window in (self._pad, self._bar):
+            if window:
+                window.lift()
+
+    @staticmethod
+    def paint(canvas, mark, left: int, top: int, scale: float) -> None:
+        from .ink import COLORS
+        color, line = COLORS[mark.color], max(2, round(3 * scale))
+        points = [(x - left, y - top) for x, y in mark.points]
+        (x1, y1), (x2, y2) = points[0], points[-1]
+        shade = {"width": line + round(3 * scale), "outline": "#202020"}
+        if mark.kind == "circle":
+            canvas.create_oval(x1, y1, x2, y2, **shade)
+            canvas.create_oval(x1, y1, x2, y2, outline=color, width=line)
+        elif mark.kind == "box":
+            canvas.create_rectangle(x1, y1, x2, y2, **shade)
+            canvas.create_rectangle(x1, y1, x2, y2, outline=color, width=line)
+        elif mark.kind == "highlight":
+            canvas.create_rectangle(x1, y1, x2, y2, fill=color, outline="")
+        elif mark.kind in ("arrow", "line", "underline", "ink"):
+            if len(points) == 1:
+                points = points * 2
+            flat, tip = [value for point in points for value in point], {"arrow": tk.LAST, "arrowshape": (round(14 * scale), round(18 * scale), round(7 * scale))} if mark.kind == "arrow" else {}
+            style = {"capstyle": tk.ROUND, "joinstyle": tk.ROUND, "smooth": mark.kind == "ink" and len(points) > 2}
+            if mark.color != "black":
+                canvas.create_line(*flat, fill="#202020", width=line + round(2.5 * scale), **style, **tip)
+            canvas.create_line(*flat, fill=color, width=line, **style, **tip)
+        elif mark.kind == "cross":
+            for ends in ((x1, y1, x2, y2), (x1, y2, x2, y1)):
+                canvas.create_line(*ends, fill="#202020", width=line + round(3 * scale))
+                canvas.create_line(*ends, fill=color, width=line)
+        elif mark.kind == "panel":
+            canvas.create_rectangle(x1, y1, x2, y2, fill="#141230", outline="#40E0D0", width=line - 1)
+            canvas.create_text((x1 + x2) / 2, y1 + 26 * scale, text=mark.words, fill="white", font=("Segoe UI Semibold", 15))
+        elif mark.kind == "node":
+            canvas.create_rectangle(x1, y1, x2, y2, fill="#1F2A44", outline=color, width=line)
+            canvas.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=mark.words, fill="white", font=("Segoe UI", 12), width=x2 - x1 - 12 * scale, justify="center")
+        else:  # A label, or the words on an arrow.
+            words = canvas.create_text(x1, y1, text=mark.words, fill="white", font=("Segoe UI Semibold", 13 if mark.kind == "label" else 10), width=round(360 * scale), justify="center")
+            box, edge = canvas.bbox(words), round((8 if mark.kind == "label" else 3) * scale)
+            canvas.create_rectangle(box[0] - edge, box[1] - edge, box[2] + edge, box[3] + edge, fill="#141230", outline=color if mark.kind == "label" else "#141230", width=max(1, line // 2))
+            canvas.tag_raise(words)
+
+    # --- Drawing by hand ---
+
+    def pen(self, on: bool) -> None:
+        if not on:
+            for window in (self._pad, self._bar):
+                if window:
+                    window.destroy()
+            self._pad = self._bar = None
+            self.refresh()
+            return
+        if self._pad:
+            return
+        left, top, wide, high = self._all_screens()
+        self._pad = pad = tk.Toplevel(self._parent, bg="black", cursor="pencil")
+        pad.overrideredirect(True)
+        pad.attributes("-topmost", True, "-alpha", 0.01)  # Can't be seen, but it gets the mouse instead of the apps below.
+        pad.geometry(f"{wide}x{high}{left:+d}{top:+d}")
+        pad.bind("<Button-1>", self._begin)
+        pad.bind("<B1-Motion>", self._go_on)
+        pad.bind("<ButtonRelease-1>", lambda _event: self._finish())
+        self._bar = bar = tk.Toplevel(self._parent, bg="#141230")
+        bar.overrideredirect(True)
+        bar.attributes("-topmost", True)
+        from .ink import COLORS
+        size, buttons = round(30 * self._scale), []
+        for name in ("red", "green", "blue", "yellow", "white", "black"):
+            button = tk.Frame(bar, width=size, height=size, bg=COLORS[name], highlightthickness=3, highlightbackground="#141230", cursor="hand2")
+            button.pack(side="left", padx=4, pady=8)
+            button.bind("<Button-1>", lambda _event, name=name: self._choose(name))
+            buttons.append((name, button))
+        self._buttons = buttons
+        for words, does in (("Eraser", lambda: self._choose("eraser")), ("Clear", self._clear), ("Done", lambda: self.pen(False))):
+            tk.Button(bar, text=words, command=does, bg="#1F2A44", fg="white", relief="flat", font=("Segoe UI", 11), padx=12).pack(side="left", padx=4, pady=8)
+        bar.update_idletasks()
+        bar.geometry(f"+{(bar.winfo_screenwidth() - bar.winfo_reqwidth()) // 2}+{round(18 * self._scale)}")
+        self._choose(self._color if self._color != "eraser" else "red")
+        self.refresh()
+
+    def _choose(self, name: str) -> None:
+        self._color = name
+        for other, button in self._buttons:
+            button.configure(highlightbackground="#40E0D0" if other == name else "#141230")
+
+    def _clear(self) -> None:
+        self._drawing.erase("all")
+        self.refresh()
+
+    def _begin(self, event) -> None:
+        from .ink import Mark
+        if self._color == "eraser":
+            self._rub(event)
+            return
+        self._line = Mark("ink", [(event.x_root, event.y_root)], self._color)
+
+    def _go_on(self, event) -> None:
+        if self._color == "eraser":
+            self._rub(event)
+        elif self._line and math.dist(self._line.points[-1], (event.x_root, event.y_root)) > 2:
+            one, other = self._line.points[-1], (event.x_root, event.y_root)
+            self._line.points.append(other)
+            from .ink import COLORS
+            self._canvas.create_line(one[0] - self._left, one[1] - self._top, other[0] - self._left, other[1] - self._top, fill=COLORS[self._color], width=max(2, round(3 * self._scale)), capstyle=tk.ROUND)
+
+    def _finish(self) -> None:
+        if self._line:
+            self._drawing.add(self._line)
+            self._line = None
+            self.refresh()
+
+    def _rub(self, event) -> None:
+        mark = self._drawing.nearest(event.x_root, event.y_root, 24 * self._scale)
+        if mark:
+            with self._drawing._lock:
+                self._drawing.marks = [other for other in self._drawing.marks if other is not mark]
+            self.refresh()

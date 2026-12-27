@@ -88,6 +88,18 @@ def list_windows(include_self: bool = False) -> list[Window]:
     return found
 
 
+def fills_screen(hwnd: int) -> bool:
+    """Does the window cover its whole screen, as a video does in full screen?"""
+    class Screen(ctypes.Structure):
+        _fields_ = [("size", w.DWORD), ("all", w.RECT), ("work", w.RECT), ("flags", w.DWORD)]
+    place, screen = w.RECT(), Screen()
+    screen.size = ctypes.sizeof(screen)
+    user32.MonitorFromWindow.restype = w.HMONITOR
+    if not user32.GetWindowRect(w.HWND(hwnd), ctypes.byref(place)) or not user32.GetMonitorInfoW(w.HMONITOR(user32.MonitorFromWindow(w.HWND(hwnd), 2)), ctypes.byref(screen)):
+        return False
+    return place.left <= screen.all.left and place.top <= screen.all.top and place.right >= screen.all.right and place.bottom >= screen.all.bottom
+
+
 def current_window() -> Window | None:
     """The window the user is working in, ignoring this app's own window."""
     front = user32.GetForegroundWindow()

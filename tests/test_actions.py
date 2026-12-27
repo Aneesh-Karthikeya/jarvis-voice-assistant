@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from voicecontrol import actions, claude, everyday, extras, hands, system, winapi  # Most of these add their actions when they load.
+from voicecontrol import actions, engine, extras, hands, system, winapi  # noqa: F401  (engine brings in every action)
 
 
 class FakeUser:
@@ -79,7 +79,7 @@ class SafetyTests(unittest.TestCase):
         self.assertFalse([path for path in found if actions.APP_DIR in path.parents])
 
     def test_only_web_addresses_open(self):
-        with mock.patch.object(actions.webbrowser, "open") as browser:
+        with mock.patch.object(actions, "_open_browser", return_value=""), mock.patch.object(actions.webbrowser, "open") as browser:
             for url in ["file:///C:/Windows", "javascript:alert(1)", "ms-settings:", "not a site"]:
                 self.assertTrue(actions.run_tool("open_website", {"url": url}, FakeUser(True)).startswith("FAILED"), url)
             browser.assert_not_called()
